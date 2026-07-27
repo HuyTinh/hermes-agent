@@ -49,6 +49,11 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
 )
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
+from agent.tool_result_send_view import (
+    apply_tool_result_send_view,
+    clear_send_view_telemetry,
+    send_view_enabled,
+)
 from agent.tool_result_shadow import clear_shadow_telemetry, derive_shadow_tool_results, shadow_enabled
 
 logger = logging.getLogger(__name__)
@@ -99,20 +104,24 @@ def _clear_stale_shadow_telemetry_if_disabled(agent) -> None:
 
 
 def _finalize_tool_result_batch(agent, messages: list, total_tools: int, effective_task_id: str, budget: BudgetConfig) -> None:
-    """Apply canonical turn-end guards, then derive optional shadow telemetry.
+    """Apply canonical guards, then derive optional shadow or model send-view data.
 
-    The shadow observer is deliberately last: it sees the persisted/budgeted
-    canonical messages but cannot alter persistence, display, or API content.
+    Canonical content is persisted and budgeted first.  ``lite`` may attach a
+    transient API-only sidecar only after those operations; ``shadow`` remains
+    observational.
     """
     _clear_stale_shadow_telemetry_if_disabled(agent)
+    if not send_view_enabled(agent):
+        clear_send_view_telemetry(agent)
     if total_tools <= 0:
         return
-    enforce_turn_budget(
-        messages[-total_tools:], env=get_active_env(effective_task_id), config=budget
-    )
+    tool_messages = messages[-total_tools:]
+    enforce_turn_budget(tool_messages, env=get_active_env(effective_task_id), config=budget)
     agent._apply_pending_steer_to_tool_results(messages, total_tools)
     if shadow_enabled(agent):
-        derive_shadow_tool_results(agent, messages[-total_tools:])
+        derive_shadow_tool_results(agent, tool_messages)
+    elif send_view_enabled(agent):
+        apply_tool_result_send_view(agent, tool_messages)
 
 # Maximum number of concurrent worker threads for parallel tool execution.
 # Mirrors the constant in ``run_agent`` for tests/imports that look here.

@@ -2073,6 +2073,19 @@ def init_agent(
             _aux_context_config = None
     agent._aux_compression_context_length_config = _aux_context_config
 
+    # Terminal tool-output reduction is explicit, fail-closed, and scoped to
+    # a derived provider send-view.  ``shadow`` preserves the prior
+    # observational mode; ``lite`` enables only scanner-validated terminal
+    # de-duplication/ANSI stripping after canonical persistence.
+    _reduction_mode = str(_agent_cfg.get("tool_result_reduction", "off") or "off").lower()
+    if _reduction_mode not in {"off", "shadow", "lite"}:
+        _ra().logger.warning(
+            "Invalid agent.tool_result_reduction=%r; using 'off'. Valid values are: off, shadow, lite.",
+            _reduction_mode,
+        )
+        _reduction_mode = "off"
+    agent._tool_result_reduction_mode = _reduction_mode
+
     # Read explicit model output-token override from config when the
     # caller did not pass one directly.
     _model_cfg = _agent_cfg.get("model", {})
