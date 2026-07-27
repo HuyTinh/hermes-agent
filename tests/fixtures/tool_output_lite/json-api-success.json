@@ -1,0 +1,1 @@
+{"tool_name":"web_extract","content":"{\n  \"request_id\": \"req_demo_001\",\n  \"status\": \"ok\",\n  \"items\": [\"synthetic-item\"]\n}\n","synthetic":true,"side_effect_free":true}

@@ -1,0 +1,83 @@
+{
+  "version": "tool-output-lite-fixtures-v1",
+  "side_effect_free": true,
+  "cases": [
+    {
+      "id": "terminal-build-progress-v1",
+      "file": "terminal-build-progress.json",
+      "category": "terminal_build",
+      "risk_tier": "low",
+      "redacted": true,
+      "expected_mode": "eligible",
+      "expected_protected_substrings": ["build/app.py", "exit code 0"],
+      "expected_required_signals": ["Build complete"],
+      "tokenizer_model_id": "provider-reported-only"
+    },
+    {
+      "id": "terminal-test-failure-v1",
+      "file": "terminal-test-failure.json",
+      "category": "terminal_test",
+      "risk_tier": "high",
+      "redacted": true,
+      "expected_mode": "bypass",
+      "expected_protected_substrings": ["tests/test_example.py:42", "AssertionError", "exit code 1"],
+      "expected_required_signals": ["1 failed, 9 passed"],
+      "tokenizer_model_id": "provider-reported-only"
+    },
+    {
+      "id": "terminal-git-diff-v1",
+      "file": "terminal-git-diff.json",
+      "category": "terminal_git",
+      "risk_tier": "high",
+      "redacted": true,
+      "expected_mode": "bypass",
+      "expected_protected_substrings": ["src/example.py", "a1b2c3d", "+return value"],
+      "expected_required_signals": ["1 file changed"],
+      "tokenizer_model_id": "provider-reported-only"
+    },
+    {
+      "id": "read-file-lines-v1",
+      "file": "read-file-lines.json",
+      "category": "read_file",
+      "risk_tier": "high",
+      "redacted": true,
+      "expected_mode": "bypass",
+      "expected_protected_substrings": ["12|def example():", "https://example.invalid/docs"],
+      "expected_required_signals": ["total_lines"],
+      "tokenizer_model_id": "provider-reported-only"
+    },
+    {
+      "id": "json-api-success-v1",
+      "file": "json-api-success.json",
+      "category": "json_api",
+      "risk_tier": "high",
+      "redacted": true,
+      "expected_mode": "bypass",
+      "expected_protected_substrings": ["\"request_id\": \"req_demo_001\"", "\"status\": \"ok\""],
+      "expected_required_signals": ["items"],
+      "tokenizer_model_id": "provider-reported-only"
+    },
+    {
+      "id": "json-api-malformed-v1",
+      "file": "json-api-malformed.json",
+      "category": "json_api",
+      "risk_tier": "high",
+      "redacted": true,
+      "expected_mode": "bypass",
+      "expected_protected_substrings": ["{\"status\": \"error\"", "line 1 column 31"],
+      "expected_required_signals": ["parse error"],
+      "tokenizer_model_id": "provider-reported-only"
+    },
+    {
+      "id": "read-file-persisted-envelope-v1",
+      "file": "read-file-persisted-envelope.json",
+      "category": "read_file",
+      "risk_tier": "high",
+      "redacted": true,
+      "expected_mode": "bypass",
+      "expected_protected_substrings": ["<persisted-output>", "handle: synthetic://full-output/demo-001"],
+      "expected_required_signals": ["full output retained"],
+      "tokenizer_model_id": "provider-reported-only"
+    }
+  ]
+}

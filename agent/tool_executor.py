@@ -49,6 +49,7 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
 )
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
+from agent.tool_result_shadow import clear_shadow_telemetry, derive_shadow_tool_results, shadow_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,29 @@ def _budget_for_agent(agent) -> BudgetConfig:
         return budget_for_context_window(int(ctx)) if ctx else DEFAULT_BUDGET
     except Exception:
         return DEFAULT_BUDGET
+
+
+def _clear_stale_shadow_telemetry_if_disabled(agent) -> None:
+    """Discard prior shadow telemetry without observing a non-shadow boundary."""
+    if not shadow_enabled(agent):
+        clear_shadow_telemetry(agent)
+
+
+def _finalize_tool_result_batch(agent, messages: list, total_tools: int, effective_task_id: str, budget: BudgetConfig) -> None:
+    """Apply canonical turn-end guards, then derive optional shadow telemetry.
+
+    The shadow observer is deliberately last: it sees the persisted/budgeted
+    canonical messages but cannot alter persistence, display, or API content.
+    """
+    _clear_stale_shadow_telemetry_if_disabled(agent)
+    if total_tools <= 0:
+        return
+    enforce_turn_budget(
+        messages[-total_tools:], env=get_active_env(effective_task_id), config=budget
+    )
+    agent._apply_pending_steer_to_tool_results(messages, total_tools)
+    if shadow_enabled(agent):
+        derive_shadow_tool_results(agent, messages[-total_tools:])
 
 # Maximum number of concurrent worker threads for parallel tool execution.
 # Mirrors the constant in ``run_agent`` for tests/imports that look here.
@@ -658,6 +682,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 messages,
                 stage=f"cancelled tool result {tc.function.name}",
             )
+        _clear_stale_shadow_telemetry_if_disabled(agent)
         return
 
     # ── Parse args + pre-execution bookkeeping ───────────────────────
@@ -1299,16 +1324,12 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     # cannot observe a partial batch, while an early drain can be discarded
     # when aggregate budget enforcement replaces that tool result.
     num_tools = len(parsed_calls)
-    if finalize and num_tools > 0:
-        turn_tool_msgs = messages[-num_tools:]
-        enforce_turn_budget(turn_tool_msgs, env=get_active_env(effective_task_id), config=_tool_budget)
-
-    # ── /steer injection ──────────────────────────────────────────────
-    # Append any pending user steer text to the last tool result so the
-    # agent sees it on its next iteration. Runs AFTER budget enforcement
-    # so the steer marker is never truncated. See steer() for details.
-    if finalize and num_tools > 0:
-        agent._apply_pending_steer_to_tool_results(messages, num_tools)
+    if finalize:
+        _finalize_tool_result_batch(
+            agent, messages, num_tools, effective_task_id, _tool_budget
+        )
+    else:
+        _clear_stale_shadow_telemetry_if_disabled(agent)
 
 
 
@@ -2010,14 +2031,12 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     # only receives this batch after all calls finish, and an early drain can
     # be discarded when aggregate budget enforcement replaces a tool result.
     num_tools_seq = len(assistant_message.tool_calls)
-    if finalize and num_tools_seq > 0:
-        enforce_turn_budget(messages[-num_tools_seq:], env=get_active_env(effective_task_id), config=_tool_budget)
-
-    # ── /steer injection ──────────────────────────────────────────────
-    # See _execute_tool_calls_parallel for the rationale. Same hook,
-    # applied to sequential execution as well.
-    if finalize and num_tools_seq > 0:
-        agent._apply_pending_steer_to_tool_results(messages, num_tools_seq)
+    if finalize:
+        _finalize_tool_result_batch(
+            agent, messages, num_tools_seq, effective_task_id, _tool_budget
+        )
+    else:
+        _clear_stale_shadow_telemetry_if_disabled(agent)
 
 
 
@@ -2072,14 +2091,10 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
 
     # ── Whole-turn finalize (budget + /steer) ─────────────────────────
     total_tools = len(assistant_message.tool_calls)
-    if total_tools > 0:
-        _tool_budget = _budget_for_agent(agent)
-        enforce_turn_budget(
-            messages[-total_tools:],
-            env=get_active_env(effective_task_id),
-            config=_tool_budget,
-        )
-        agent._apply_pending_steer_to_tool_results(messages, total_tools)
+    _tool_budget = _budget_for_agent(agent)
+    _finalize_tool_result_batch(
+        agent, messages, total_tools, effective_task_id, _tool_budget
+    )
 
 
 __all__ = [

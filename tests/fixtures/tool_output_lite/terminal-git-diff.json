@@ -1,0 +1,1 @@
+{"tool_name":"terminal","content":"diff --git a/src/example.py b/src/example.py\nindex a1b2c3d..d4e5f6a 100644\n--- a/src/example.py\n+++ b/src/example.py\n+return value\n1 file changed\n","synthetic":true,"side_effect_free":true}
