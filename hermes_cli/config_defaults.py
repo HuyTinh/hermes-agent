@@ -2787,6 +2787,10 @@ DEFAULT_CONFIG = {
         #               ignored paths — node_modules, venv, build outputs —
         #               are never touched.
         "non_interactive_local_changes": "stash",
+        # Local opt-in safety interlock. When true, direct `hermes update`
+        # calls are rejected unless the invocation came from the local
+        # hermes-safe-update wrapper.
+        "safe_update_guard": False,
         # Refresh an already-installed cua-driver during `hermes update`.
         # The refresh is best-effort and macOS-only. Turn this off if the
         # upstream installer is not appropriate for the machine, for example

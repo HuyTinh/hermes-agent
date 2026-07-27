@@ -9061,6 +9061,25 @@ def _size_delta_label(saved_mb: float) -> str:
     return f"grew by {-saved_mb:.1f} MB"
 
 
+def _safe_update_guard_blocks_direct_update() -> bool:
+    """Return true when this profile requires the safe-update wrapper.
+
+    This is a local safety interlock, not a security boundary: the wrapper
+    sets its one-process environment marker before delegating to this command.
+    A config-read failure stays fail-open so a broken config cannot strand a
+    user without an update path.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        updates = (load_config() or {}).get("updates", {})
+        enabled = isinstance(updates, dict) and bool(updates.get("safe_update_guard", False))
+    except Exception as exc:
+        logger.debug("Could not read updates.safe_update_guard: %s", exc)
+        return False
+    return enabled and os.environ.get("HERMES_SAFE_UPDATE_WRAPPER") != "1"
+
+
 def cmd_update(args):
     """Update Hermes Agent to the latest version.
 
@@ -9075,6 +9094,10 @@ def cmd_update(args):
         managed_error,
         recommended_update_command_for_method,
     )
+
+    if _safe_update_guard_blocks_direct_update():
+        print("Direct `hermes update` is blocked by updates.safe_update_guard. Use `hermes safe-update` instead.")
+        sys.exit(64)
 
     if is_managed():
         managed_error("update Hermes Agent")
