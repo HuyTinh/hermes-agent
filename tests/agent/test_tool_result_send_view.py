@@ -97,6 +97,66 @@ def test_historical_tool_api_content_sidecar_is_applied_to_outgoing_copy_only():
     assert source["content"] == "canonical\ncanonical\n"
 
 
+def test_lite_batch_uses_distinct_trusted_handles_without_cross_message_sidecars(monkeypatch):
+    from agent.tool_executor import _finalize_tool_result_batch
+    from tools.budget_config import BudgetConfig
+    from tools.tool_result_storage import TRUSTED_PERSISTENCE_KEY
+
+    writes: list[str] = []
+    def execute(command, **_kwargs):
+        writes.append(command)
+        return {"returncode": 0}
+
+    monkeypatch.setattr("agent.tool_executor.get_active_env", lambda _task: SimpleNamespace(execute=execute))
+    agent = SimpleNamespace(_tool_result_reduction_mode="lite", _apply_pending_steer_to_tool_results=lambda *_args: None)
+    messages = [_terminal_message("first\n" * 100), _terminal_message("second\n" * 100)]
+
+    _finalize_tool_result_batch(agent, messages, 2, "task", BudgetConfig(turn_budget=1, preview_size=16))
+
+    handles = [message[TRUSTED_PERSISTENCE_KEY] for message in messages]
+    assert len(writes) == 2
+    assert len(set(handles)) == 2
+    assert all("api_content" in message for message in messages)
+
+
+def test_lite_persistence_failure_has_no_handle_or_api_sidecar(monkeypatch):
+    from agent.tool_executor import _finalize_tool_result_batch
+    from tools.budget_config import BudgetConfig
+    from tools.tool_result_storage import TRUSTED_PERSISTENCE_KEY
+
+    env = SimpleNamespace(execute=lambda *_args, **_kwargs: {"returncode": 1})
+    monkeypatch.setattr("agent.tool_executor.get_active_env", lambda _task: env)
+    agent = SimpleNamespace(
+        _tool_result_reduction_mode="lite",
+        _apply_pending_steer_to_tool_results=lambda *_args: None,
+    )
+    messages = [_terminal_message("repeat\n" * 100)]
+
+    _finalize_tool_result_batch(agent, messages, 1, "task", BudgetConfig(turn_budget=1, preview_size=16))
+
+    assert TRUSTED_PERSISTENCE_KEY not in messages[0]
+    assert "api_content" not in messages[0]
+
+
+def test_lite_persisted_result_keeps_authoritative_handle_sidecar(monkeypatch):
+    from agent.tool_executor import _finalize_tool_result_batch
+    from tools.budget_config import BudgetConfig
+    from tools.tool_result_storage import TRUSTED_PERSISTENCE_KEY
+
+    env = SimpleNamespace(execute=lambda *_args, **_kwargs: {"returncode": 0})
+    monkeypatch.setattr("agent.tool_executor.get_active_env", lambda _task: env)
+    agent = SimpleNamespace(
+        _tool_result_reduction_mode="lite",
+        _apply_pending_steer_to_tool_results=lambda *_args: None,
+    )
+    messages = [_terminal_message("repeat\n" * 100)]
+
+    _finalize_tool_result_batch(agent, messages, 1, "task", BudgetConfig(turn_budget=1, preview_size=16))
+
+    assert messages[0][TRUSTED_PERSISTENCE_KEY].endswith(".txt")
+    assert "api_content" in messages[0]
+
+
 def test_executor_finalizer_attaches_lite_sidecar_only_after_budgeting():
     from agent.tool_executor import _finalize_tool_result_batch
     from tools.budget_config import DEFAULT_BUDGET

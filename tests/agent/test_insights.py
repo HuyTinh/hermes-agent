@@ -388,6 +388,12 @@ class TestTerminalFormatting:
         assert "Notable Sessions" in text
 
 
+        assert "Input tokens" in text
+        assert "Output tokens" in text
+        # Token buckets are auditable; pricing remains hidden when unavailable.
+        assert "Est. cost" not in text
+        assert "Cache read" in text
+        assert "Cache write" in text
 
 
     def test_terminal_format_hides_cost_for_custom_models(self, db):

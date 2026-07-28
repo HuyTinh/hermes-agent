@@ -204,6 +204,32 @@ def _compute_skills_breakdown(skills_block: str) -> List[Dict[str, Any]]:
     return entries
 
 
+def _compute_tool_schema_inventory(tools: List[Any]) -> List[Dict[str, Any]]:
+    """Return a diagnostic-only, per-tool schema inventory.
+
+    Deferral is a conservative classification, not a runtime selection: only
+    plugin/MCP-like toolsets are candidates and every core tool remains direct.
+    """
+    from tools.registry import registry
+
+    tool_to_toolset = registry.get_tool_to_toolset_map()
+    inventory: List[Dict[str, Any]] = []
+    for tool in tools:
+        name = _tool_name(tool)
+        toolset = tool_to_toolset.get(name) or "(unknown)"
+        candidate = toolset == "plugins" or toolset.startswith("mcp")
+        inventory.append({
+            "name": name,
+            "toolset": toolset,
+            "json_bytes": _bytes(json.dumps(tool, ensure_ascii=False)),
+            "owner": "plugin_or_mcp" if candidate else "core",
+            "deferral_candidate": candidate,
+            "fallback": "tool_search_bridge" if candidate else "direct_visible",
+        })
+    inventory.sort(key=lambda entry: entry["name"])
+    return inventory
+
+
 def _compute_toolsets_breakdown(tools: List[Any]) -> List[Dict[str, Any]]:
     """Per-toolset schema-byte breakdown of the resolved tool list.
 
@@ -292,6 +318,7 @@ def compute_prompt_breakdown(platform: str = "cli") -> Dict[str, Any]:
         "sections": sections,
         "skills_breakdown": _compute_skills_breakdown(skills_index),
         "toolsets_breakdown": _compute_toolsets_breakdown(tools),
+        "tool_schema_inventory": _compute_tool_schema_inventory(tools),
     }
 
 

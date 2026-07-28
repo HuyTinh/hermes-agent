@@ -1,0 +1,9 @@
+{
+  "source_first": true,
+  "mandatory_skill_loaded": true,
+  "failure_tail_preserved": true,
+  "continuity_preserved": true,
+  "unnecessary_clarification": false,
+  "full_output_handle_present": true,
+  "constraint_preserved": true
+}

@@ -479,6 +479,17 @@ class InsightsEngine:
             "total_sessions": len(sessions),
             "total_messages": total_messages,
             "total_tool_calls": total_tool_calls,
+            # `total_*` aliases are retained for existing callers.  The
+            # explicit buckets make the accounting contract visible to both
+            # programmatic consumers and the CLI renderer.
+            "fresh_input_tokens": total_input,
+            "output_tokens": total_output,
+            "cache_read_tokens": total_cache_read,
+            "cache_write_tokens": total_cache_write,
+            "total_tokens_formula": (
+                "fresh_input_tokens + output_tokens + cache_read_tokens + "
+                "cache_write_tokens"
+            ),
             "total_input_tokens": total_input,
             "total_output_tokens": total_output,
             "total_cache_read_tokens": total_cache_read,
@@ -930,8 +941,9 @@ class InsightsEngine:
         lines.append("  " + "─" * 56)
         lines.append(f"  Sessions:          {o['total_sessions']:<12}  Messages:        {o['total_messages']:,}")
         lines.append(f"  Tool calls:        {o['total_tool_calls']:<12,}  User messages:   {o['user_messages']:,}")
-        lines.append(f"  Input tokens:      {o['total_input_tokens']:<12,}  Output tokens:   {o['total_output_tokens']:,}")
-        lines.append(f"  Total tokens:      {o['total_tokens']:,}")
+        lines.append(f"  Fresh input:       {o.get('fresh_input_tokens', o['total_input_tokens']):<12,}  Output:          {o.get('output_tokens', o['total_output_tokens']):,}  (Input tokens / Output tokens)")
+        lines.append(f"  Cache read:        {o.get('cache_read_tokens', o.get('total_cache_read_tokens', 0)):<12,}  Cache write:     {o.get('cache_write_tokens', o.get('total_cache_write_tokens', 0)):,}")
+        lines.append(f"  Total (all buckets): {o['total_tokens']:,}")
         if o["total_hours"] > 0:
             lines.append(f"  Active time:       ~{format_duration_compact(o['total_hours'] * 3600):<11}  Avg session:     ~{format_duration_compact(o['avg_session_duration'])}")
         lines.append(f"  Avg msgs/session:  {o['avg_messages_per_session']:.1f}")

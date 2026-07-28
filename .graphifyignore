@@ -1,0 +1,23 @@
+# Runtime-core graph: keep the default incremental graph fast and queryable.
+# Full UI/docs/test topology can be regenerated explicitly in a separate output
+# directory when performing a broad architecture review.
+/graphify-out*/
+/apps/
+/ui-tui/
+/web/
+/website/
+/tests/
+/tests-js/
+/optional-skills/
+/skills/
+/plugins/
+gateway/
+tui_gateway/
+acp_adapter/
+cron/
+# JavaScript-only distribution/bridge entrypoints bypass Graphify's AST cache;
+# they are outside the Python runtime-core scope above.
+/eslint.config.shared.mjs
+/hermes
+/scripts/hermes-gateway
+/scripts/whatsapp-bridge/

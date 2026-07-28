@@ -167,6 +167,28 @@ def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] 
         pass
 
 
+def run_internal_benchmark_child(
+    prompt: str, *, model: Optional[str] = None, provider: Optional[str] = None,
+    benchmark_conversation_history: list[dict[str, object]] | None = None,
+) -> tuple[str, dict]:
+    """Run the private, report-only benchmark child path.
+
+    This is an internal Python entrypoint, deliberately separate from the
+    public ``hermes -z`` interface. It forces the no-persistence/empty-toolset
+    boundary before agent construction; benchmark orchestration owns any child
+    subprocess and receipt lifecycle.
+    """
+    return _run_agent(
+        prompt,
+        model=model,
+        provider=provider,
+        toolsets=[],
+        use_config_toolsets=False,
+        benchmark_child=True,
+        benchmark_conversation_history=benchmark_conversation_history,
+    )
+
+
 def run_oneshot(
     prompt: str,
     model: Optional[str] = None,
@@ -310,15 +332,35 @@ def _create_session_db_for_oneshot():
         return None
 
 
+def _benchmark_child_runtime(
+    *, benchmark_child: bool, session_db: object | None, toolsets: list[str] | None
+) -> tuple[object | None, list[str] | None]:
+    """Apply the internal benchmark-child isolation boundary.
+
+    This is deliberately not a public CLI/config setting. A report-only
+    benchmark child has no session store and an empty toolset before agent
+    construction, so recall cannot lazily reopen the caller state DB and no
+    side-effect-capable tool can be injected from ambient configuration.
+    """
+    if benchmark_child:
+        return None, []
+    return session_db, toolsets
+
+
 def _run_agent(
     prompt: str,
     model: Optional[str] = None,
     provider: Optional[str] = None,
     toolsets: object = None,
     use_config_toolsets: bool = True,
+    *,
+    benchmark_child: bool = False,
+    benchmark_conversation_history: list[dict[str, object]] | None = None,
 ) -> tuple[str, dict]:
     """Build an AIAgent exactly like a normal CLI chat turn would, then
     run a single conversation.  Returns ``(final_response, run_result)``."""
+    if benchmark_conversation_history is not None and not benchmark_child:
+        raise ValueError("benchmark history is internal-only")
     # Imports are local so they don't run when hermes is invoked for
     # other commands (keeps top-level CLI startup cheap).
     from hermes_cli.config import load_config
@@ -395,21 +437,29 @@ def _run_agent(
     if toolsets_list is None and use_config_toolsets:
         toolsets_list = sorted(_get_platform_tools(cfg, "cli"))
 
-    # Ensure MCP tools are discovered before building the agent.  Oneshot
-    # bypasses cli.py's _prepare_agent_startup MCP background path and
-    # HermesCLI._init_agent's wait — it builds AIAgent directly here, so the
-    # tool snapshot at construction time misses any MCP server that hasn't
-    # registered yet.  This helper starts discovery if needed (idempotent) and
-    # bounded-waits with the larger single-query bound (default 15s) because
-    # there is only ONE turn and no between-turns late-binding refresh (#38448).
-    from hermes_cli.mcp_startup import ensure_mcp_discovery_before_agent_build
+    # Ensure MCP tools are discovered before building a normal one-shot agent.
+    # Benchmark children deliberately retain their no-tool/no-persistence
+    # isolation boundary and must not trigger ambient MCP discovery.
+    if not benchmark_child:
+        # Oneshot bypasses cli.py's _prepare_agent_startup MCP background path
+        # and HermesCLI._init_agent's wait. It builds AIAgent directly here, so
+        # the tool snapshot at construction time could otherwise miss an MCP
+        # server that has not registered yet.
+        from hermes_cli.mcp_startup import ensure_mcp_discovery_before_agent_build
 
-    ensure_mcp_discovery_before_agent_build(
-        logger=logging.getLogger(__name__),
-        single_query=True,
+        ensure_mcp_discovery_before_agent_build(
+            logger=logging.getLogger(__name__),
+            single_query=True,
+        )
+
+    # Do not instantiate SessionDB in the private benchmark child: passing
+    # ``None`` after opening it would still touch canonical state.db.
+    session_db = None if benchmark_child else _create_session_db_for_oneshot()
+    session_db, toolsets_list = _benchmark_child_runtime(
+        benchmark_child=benchmark_child,
+        session_db=session_db,
+        toolsets=toolsets_list,
     )
-
-    session_db = _create_session_db_for_oneshot()
     # The try spans agent construction (not just ``chat``) so the SQLite store
     # opened above is always closed — including when ``AIAgent(...)`` itself
     # raises on a provider/config error. The one-shot exit path hard-exits via
@@ -432,6 +482,12 @@ def _run_agent(
             quiet_mode=True,
             platform="cli",
             session_db=session_db,
+            # Private benchmark children must not load user/project context,
+            # identity, or memory. Normal oneshot preserves its existing
+            # context behavior.
+            skip_context_files=benchmark_child,
+            load_soul_identity=False,
+            skip_memory=benchmark_child,
             credential_pool=runtime.get("credential_pool"),
             fallback_model=_fb or None,
             # Interactive callbacks are intentionally NOT wired beyond this
@@ -448,13 +504,21 @@ def _run_agent(
             clarify_callback=_oneshot_clarify_callback,
         )
 
+        # The hard flag is set before conversation, callbacks, or tool dispatch.
+        # It complements ``session_db=None`` in case an internal path attempts a
+        # persistence operation after construction.
+        if benchmark_child:
+            agent._persist_disabled = True
+
         # Belt-and-braces: make sure AIAgent doesn't invoke any streaming
         # display callbacks that would bypass our stdout capture.
         agent.suppress_status_output = True
         agent.stream_delta_callback = None
         agent.tool_gen_callback = None
 
-        result = agent.run_conversation(prompt)
+        result = agent.run_conversation(
+            prompt, conversation_history=benchmark_conversation_history
+        )
         return (result.get("final_response") or "", result)
     finally:
         # Ordering deliberately mirrors gateway/run.py:_cleanup_agent_resources,

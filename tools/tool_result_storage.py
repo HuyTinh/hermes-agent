@@ -28,6 +28,7 @@ import os
 import re
 import shlex
 import uuid
+from dataclasses import dataclass
 
 from tools.budget_config import (
     DEFAULT_PREVIEW_SIZE_CHARS,
@@ -38,11 +39,27 @@ from tools.budget_config import (
 logger = logging.getLogger(__name__)
 PERSISTED_OUTPUT_TAG = "<persisted-output>"
 PERSISTED_OUTPUT_CLOSING_TAG = "</persisted-output>"
+# This sidecar is set only by a successful local persistence write. Never infer
+# persistence from tool-controlled text containing a marker/path.
+TRUSTED_PERSISTENCE_KEY = "_hermes_trusted_persistence"
 STORAGE_DIR = "/tmp/hermes-results"
 HEREDOC_MARKER = "HERMES_PERSIST_EOF"
 _BUDGET_TOOL_NAME = "__budget_enforcement__"
 _UNSAFE_RESULT_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 _MAX_RESULT_FILENAME_STEM = 120
+
+
+@dataclass(frozen=True)
+class PersistedToolResult:
+    """Trusted persistence outcome; ``handle`` exists only after a successful write."""
+
+    content: str
+    persisted: bool
+    handle: str | None
+    original_utf8_bytes: int = 0
+    omitted_utf8_bytes: int = 0
+    omitted_lines: int = 0
+    next_offset: int | None = None
 
 
 def _resolve_storage_dir(env) -> str:
@@ -121,6 +138,7 @@ def _build_persisted_message(
     has_more: bool,
     original_size: int,
     file_path: str,
+    tail: str = "",
 ) -> str:
     """Build the <persisted-output> replacement block."""
     size_kb = original_size / 1024
@@ -137,8 +155,51 @@ def _build_persisted_message(
     msg += preview
     if has_more:
         msg += "\n..."
+    if tail and tail not in preview:
+        msg += f"\n\nTail (last {len(tail)} chars):\n{tail}"
     msg += f"\n{PERSISTED_OUTPUT_CLOSING_TAG}"
     return msg
+
+
+def persist_tool_result_record(
+    content: str, tool_name: str, tool_use_id: str, env=None,
+    config: BudgetConfig = DEFAULT_BUDGET, threshold: int | float | None = None,
+) -> PersistedToolResult:
+    """Persist once and return an authoritative handle only on write success."""
+    effective_threshold = threshold if threshold is not None else config.resolve_threshold(tool_name)
+    if effective_threshold == float("inf") or len(content) <= effective_threshold:
+        return PersistedToolResult(content=content, persisted=False, handle=None)
+    remote_path = f"{_resolve_storage_dir(env)}/{_safe_result_filename(tool_use_id)}"
+    preview, has_more = generate_preview(content, max_chars=config.preview_size)
+    if env is not None:
+        try:
+            if _write_to_sandbox(content, remote_path, env):
+                tail_size = max(config.preview_size, 256)
+                tail = content[-tail_size:]
+                tail_start = max(len(preview), len(content) - len(tail))
+                omitted = content[len(preview) : tail_start]
+                line_breaks = r"\r\n|\r|\n"
+                next_offset = len(re.findall(line_breaks, preview)) + 1 if preview.endswith(("\n", "\r")) else None
+                return PersistedToolResult(
+                    content=_build_persisted_message(
+                        preview, has_more, len(content), remote_path,
+                        tail=content[-max(config.preview_size, 256) :],
+                    ),
+                    persisted=True,
+                    handle=remote_path,
+                    original_utf8_bytes=len(content.encode("utf-8")),
+                    omitted_utf8_bytes=len(omitted.encode("utf-8")),
+                    omitted_lines=len(re.findall(line_breaks, omitted)),
+                    next_offset=next_offset,
+                )
+        except Exception:
+            pass
+    return PersistedToolResult(
+        content=(f"{preview}\n\n[Truncated: tool response was {len(content):,} chars. "
+                 "Full output could not be saved to sandbox.]"),
+        persisted=False,
+        handle=None,
+    )
 
 
 def maybe_persist_tool_result(
@@ -185,7 +246,13 @@ def maybe_persist_tool_result(
                     "Persisted large tool result: %s (%s, %d chars -> %s)",
                     tool_name, tool_use_id, len(content), remote_path,
                 )
-                return _build_persisted_message(preview, has_more, len(content), remote_path)
+                return _build_persisted_message(
+                    preview,
+                    has_more,
+                    len(content),
+                    remote_path,
+                    tail=content[-max(config.preview_size, 256) :],
+                )
         except Exception as exc:
             logger.warning("Sandbox write failed for %s: %s", tool_use_id, exc)
 
@@ -219,22 +286,26 @@ def enforce_turn_budget(
         content = msg.get("content", "")
         size = len(content)
         total_size += size
-        if PERSISTED_OUTPUT_TAG not in content:
+        if not msg.get(TRUSTED_PERSISTENCE_KEY):
             candidates.append((i, size))
 
     if total_size <= config.turn_budget:
         return tool_messages
 
     candidates.sort(key=lambda x: x[1], reverse=True)
+    seen_tool_use_ids: set[str] = set()
 
     for idx, size in candidates:
         if total_size <= config.turn_budget:
             break
         msg = tool_messages[idx]
         content = msg["content"]
-        tool_use_id = msg.get("tool_call_id", f"budget_{idx}")
+        tool_use_id = str(msg.get("tool_call_id", f"budget_{idx}"))
+        if tool_use_id in seen_tool_use_ids:
+            tool_use_id = f"{tool_use_id}_{idx}"
+        seen_tool_use_ids.add(tool_use_id)
 
-        replacement = maybe_persist_tool_result(
+        record = persist_tool_result_record(
             content=content,
             tool_name=_BUDGET_TOOL_NAME,
             tool_use_id=tool_use_id,
@@ -242,10 +313,13 @@ def enforce_turn_budget(
             config=config,
             threshold=0,
         )
+        replacement = record.content
         if replacement != content:
             total_size -= size
             total_size += len(replacement)
             tool_messages[idx]["content"] = replacement
+            if record.persisted:
+                tool_messages[idx][TRUSTED_PERSISTENCE_KEY] = record.handle
             logger.info(
                 "Budget enforcement: persisted tool result %s (%d chars)",
                 tool_use_id, size,

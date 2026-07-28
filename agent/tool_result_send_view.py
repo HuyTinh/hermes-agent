@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence, TypedDict
 
 from agent.tool_result_reduction import reduce_tool_result
-from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
+from tools.tool_result_storage import PERSISTED_OUTPUT_TAG, TRUSTED_PERSISTENCE_KEY
 
 _MODE = "lite"
 _TERMINAL_TOOL = "terminal"
@@ -88,7 +88,13 @@ def apply_tool_result_send_view(agent: Any, tool_messages: Sequence[Mapping[str,
         if not isinstance(canonical, str):
             _add_reason(bypass_reasons, "unsupported_tool")
         elif PERSISTED_OUTPUT_TAG in canonical:
-            _add_reason(bypass_reasons, "persisted_output")
+            if message.get(TRUSTED_PERSISTENCE_KEY):
+                try:
+                    message["api_content"] = canonical  # type: ignore[index]
+                except Exception:
+                    _add_reason(bypass_reasons, "reducer_error")
+            else:
+                _add_reason(bypass_reasons, "persisted_output")
         else:
             try:
                 outcome = reduce_tool_result(canonical, mode=_MODE, tool_name=_TERMINAL_TOOL)
