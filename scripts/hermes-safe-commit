@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Commit explicitly selected Hermes overlay files without staging generated output.
+set -euo pipefail
+
+DEFAULT_REPO="${LOCALAPPDATA:-$HOME/AppData/Local}/hermes/hermes-agent"
+REPO="$DEFAULT_REPO"
+MESSAGE=""
+USE_STAGED=false
+CHECK_ONLY=false
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  hermes-safe-commit --check [--repo PATH]
+  hermes-safe-commit -m MESSAGE [--repo PATH] -- PATH...
+  hermes-safe-commit --staged -m MESSAGE [--repo PATH]
+
+Safeguards:
+  - operates only on branch local/hermes-customizations;
+  - stages only explicitly named paths, never `git add .`;
+  - rejects generated .serena/ and graphify-out*/ paths;
+  - rejects a merge/rebase in progress;
+  - checks staged whitespace before committing.
+
+Use --staged only after reviewing `git diff --cached` yourself.
+USAGE
+}
+
+fail() {
+  printf 'hermes-safe-commit: %s\n' "$*" >&2
+  exit 2
+}
+
+is_generated_path() {
+  case "$1" in
+    .serena|.serena/*|graphify-out|graphify-out/*|graphify-out-full-backup-*|graphify-out-full-backup-*/*)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+while (($#)); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0 ;;
+    --check)
+      CHECK_ONLY=true
+      shift ;;
+    --staged)
+      USE_STAGED=true
+      shift ;;
+    -m|--message)
+      (($# >= 2)) || fail "$1 requires a message"
+      MESSAGE="$2"
+      shift 2 ;;
+    --repo)
+      (($# >= 2)) || fail "--repo requires a path"
+      REPO="$2"
+      shift 2 ;;
+    --)
+      shift
+      break ;;
+    *)
+      fail "unknown option: $1 (put file paths after --)" ;;
+  esac
+done
+
+if [[ ! -d "$REPO" ]]; then
+  fail "repository directory not found: $REPO"
+fi
+cd "$REPO"
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "not a Git repository: $REPO"
+
+branch="$(git branch --show-current)"
+[[ "$branch" == "local/hermes-customizations" ]] || fail "refusing branch '$branch'; expected local/hermes-customizations"
+
+for marker in MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD; do
+  [[ ! -e "$(git rev-parse --git-path "$marker")" ]] || fail "Git operation in progress ($marker)"
+done
+
+if "$CHECK_ONLY"; then
+  (($# == 0)) || fail "--check does not accept file paths"
+elif "$USE_STAGED"; then
+  (($# == 0)) || fail "--staged does not accept file paths"
+else
+  [[ -n "$MESSAGE" ]] || fail "a commit message is required (-m MESSAGE)"
+  (($# > 0)) || fail "name one or more paths after --, or use --staged"
+  for path in "$@"; do
+    [[ -n "$path" && "$path" != /* && "$path" != ../* && "$path" != */../* ]] || fail "path must stay inside the repository: $path"
+    is_generated_path "$path" && fail "generated path is not commit-eligible: $path"
+  done
+  [[ -z "$(git diff --cached --name-only)" ]] || fail "index already has staged changes; review and use --staged, or unstage them first"
+  git add -- "$@"
+fi
+
+staged_paths="$(git diff --cached --name-only)"
+if [[ -z "$staged_paths" ]]; then
+  if "$CHECK_ONLY"; then
+    printf 'hermes-safe-commit: repository and branch checks passed; nothing is staged.\n'
+    exit 0
+  fi
+  fail "nothing is staged"
+fi
+
+while IFS= read -r path; do
+  is_generated_path "$path" && fail "generated path is staged: $path"
+done <<< "$staged_paths"
+
+git diff --cached --check
+
+if "$CHECK_ONLY"; then
+  printf 'hermes-safe-commit: staged checks passed.\n'
+  git diff --cached --stat
+  exit 0
+fi
+
+git commit -m "$MESSAGE"
+printf 'hermes-safe-commit: committed successfully.\n'
