@@ -34,6 +34,13 @@ DEFAULT_CONFIG = {
         # canonical transcript/storage content and reduces only scanner-approved
         # duplicate unprotected lines and ANSI noise before model requests.
         "tool_result_reduction": "off",
+        # Optional two-tier skills-index compaction. Default remains the full
+        # index; malformed/partial opt-in policy must fall back to it.
+        "skill_index_compaction": {
+            "enabled": False,
+            "categories": [],
+            "skill_tags": {},
+        },
         # Inactivity timeout for gateway agent execution (seconds).
         # The agent can run indefinitely as long as it's actively calling
         # tools or receiving API responses.  Only fires when the agent has

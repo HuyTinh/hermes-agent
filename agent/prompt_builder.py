@@ -1585,6 +1585,7 @@ def build_skills_system_prompt(
     available_tools: "set[str] | None" = None,
     available_toolsets: "set[str] | None" = None,
     compact_categories: "frozenset[str] | None" = None,
+    compact_skill_tags: "dict[str, tuple[str, ...]] | None" = None,
 ) -> str:
     """Build a compact skill index for the system prompt.
 
@@ -1625,6 +1626,7 @@ def build_skills_system_prompt(
         _platform_hint,
         tuple(sorted(disabled)),
         tuple(sorted(compact_categories or ())),
+        tuple(sorted((name, tuple(tags)) for name, tags in (compact_skill_tags or {}).items())),
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -1801,7 +1803,7 @@ def build_skills_system_prompt(
     )
 
     hidden_note = ""
-    if demoted:
+    if demoted and compact_skill_tags is None:
         hidden_note = (
             "\n(Categories marked [names only] are outside the current coding "
             "context, so their descriptions are omitted — the skills work "
@@ -1817,8 +1819,16 @@ def build_skills_system_prompt(
             seen = set()
             if category in demoted:
                 names = sorted({name for name, _ in skills_by_category[category]})
-                index_lines.append(f"  {category} [names only]: {', '.join(names)}")
-                continue
+                if compact_skill_tags is not None:
+                    from agent.skill_index_compaction import render_compact_category
+
+                    compact_line = render_compact_category(category, names, compact_skill_tags)
+                    if compact_line is not None:
+                        index_lines.append(compact_line)
+                        continue
+                else:
+                    index_lines.append(f"  {category} [names only]: {', '.join(names)}")
+                    continue
             cat_desc = category_descriptions.get(category, "")
             if cat_desc:
                 index_lines.append(f"  {category}: {cat_desc}")

@@ -1767,6 +1767,10 @@ def init_agent(
         _agent_section = {}
     agent._tool_use_enforcement = _agent_section.get("tool_use_enforcement", "auto")
 
+    # Two-tier skills-index compaction is opt-in and parsed once per agent so
+    # prompt construction stays deterministic/cache-stable for a session.
+    agent._skill_index_compaction = _agent_section.get("skill_index_compaction", {})
+
     # Intent-ack continuation config: "auto" (default — codex_responses only,
     # the historical gate), true (all api_modes), false (never), or a list of
     # model-name substrings.  Resolved against the active api_mode/model in the

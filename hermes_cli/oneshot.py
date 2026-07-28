@@ -24,9 +24,9 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from gateway.session_context import declare_stateless_channel
 from hermes_cli.fallback_config import get_fallback_chain
@@ -167,9 +167,33 @@ def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] 
         pass
 
 
+@contextmanager
+def _benchmark_skill_index_catalogue(variant: str) -> Iterator[object]:
+    """Temporarily redirect only prompt-builder skill discovery to synthetic data."""
+    if variant not in {"baseline", "creative_compact"}:
+        raise ValueError("unsupported skill-index benchmark variant")
+
+    from agent import prompt_builder
+    from hermes_cli.benchmark_skill_index_fixtures import temporary_creative_skill_catalogue
+
+    original_local = prompt_builder.get_skills_dir
+    original_all = prompt_builder.get_all_skills_dirs
+    with temporary_creative_skill_catalogue() as catalogue:
+        prompt_builder.clear_skills_system_prompt_cache(clear_snapshot=True)
+        prompt_builder.get_skills_dir = lambda: catalogue.root
+        prompt_builder.get_all_skills_dirs = lambda: [catalogue.root]
+        try:
+            yield catalogue
+        finally:
+            prompt_builder.get_skills_dir = original_local
+            prompt_builder.get_all_skills_dirs = original_all
+            prompt_builder.clear_skills_system_prompt_cache(clear_snapshot=True)
+
+
 def run_internal_benchmark_child(
     prompt: str, *, model: Optional[str] = None, provider: Optional[str] = None,
     benchmark_conversation_history: list[dict[str, object]] | None = None,
+    benchmark_skill_index_variant: str | None = None,
 ) -> tuple[str, dict]:
     """Run the private, report-only benchmark child path.
 
@@ -178,6 +202,10 @@ def run_internal_benchmark_child(
     boundary before agent construction; benchmark orchestration owns any child
     subprocess and receipt lifecycle.
     """
+    if benchmark_skill_index_variant is not None and benchmark_skill_index_variant not in {
+        "baseline", "creative_compact"
+    }:
+        raise ValueError("unsupported skill-index benchmark variant")
     return _run_agent(
         prompt,
         model=model,
@@ -186,6 +214,7 @@ def run_internal_benchmark_child(
         use_config_toolsets=False,
         benchmark_child=True,
         benchmark_conversation_history=benchmark_conversation_history,
+        benchmark_skill_index_variant=benchmark_skill_index_variant,
     )
 
 
@@ -356,11 +385,14 @@ def _run_agent(
     *,
     benchmark_child: bool = False,
     benchmark_conversation_history: list[dict[str, object]] | None = None,
+    benchmark_skill_index_variant: str | None = None,
 ) -> tuple[str, dict]:
     """Build an AIAgent exactly like a normal CLI chat turn would, then
     run a single conversation.  Returns ``(final_response, run_result)``."""
     if benchmark_conversation_history is not None and not benchmark_child:
         raise ValueError("benchmark history is internal-only")
+    if benchmark_skill_index_variant is not None and not benchmark_child:
+        raise ValueError("skill-index benchmark policy is internal-only")
     # Imports are local so they don't run when hermes is invoked for
     # other commands (keeps top-level CLI startup cheap).
     from hermes_cli.config import load_config
@@ -464,6 +496,11 @@ def _run_agent(
     # opened above is always closed — including when ``AIAgent(...)`` itself
     # raises on a provider/config error. The one-shot exit path hard-exits via
     # os._exit and skips finalizers, so an un-closed connection here would leak.
+    catalogue_context = None
+    catalogue = None
+    if benchmark_skill_index_variant is not None:
+        catalogue_context = _benchmark_skill_index_catalogue(benchmark_skill_index_variant)
+        catalogue = catalogue_context.__enter__()
     agent = None
     try:
         # Read the effective fallback chain from profile config so oneshot
@@ -509,6 +546,17 @@ def _run_agent(
         # persistence operation after construction.
         if benchmark_child:
             agent._persist_disabled = True
+        if catalogue is not None:
+            agent._force_full_skill_index = benchmark_skill_index_variant == "baseline"
+            agent._skill_index_compaction = (
+                {
+                    "enabled": True,
+                    "categories": [catalogue.category],
+                    "skill_tags": catalogue.skill_tags,
+                }
+                if benchmark_skill_index_variant == "creative_compact"
+                else {}
+            )
 
         # Belt-and-braces: make sure AIAgent doesn't invoke any streaming
         # display callbacks that would bypass our stdout capture.
@@ -519,6 +567,11 @@ def _run_agent(
         result = agent.run_conversation(
             prompt, conversation_history=benchmark_conversation_history
         )
+        if catalogue is not None:
+            result = dict(result)
+            result["benchmark_catalogue_identity"] = catalogue.identity
+            result["benchmark_skill_index_variant"] = benchmark_skill_index_variant
+            result["benchmark_isolation_attested"] = True
         return (result.get("final_response") or "", result)
     finally:
         # Ordering deliberately mirrors gateway/run.py:_cleanup_agent_resources,
@@ -545,6 +598,8 @@ def _run_agent(
                 session_db.close()
             except Exception:
                 logging.debug("oneshot session store cleanup failed", exc_info=True)
+        if catalogue_context is not None:
+            catalogue_context.__exit__(*sys.exc_info())
 
 
 def _oneshot_clarify_callback(question: str, choices=None, multi_select=False) -> str:

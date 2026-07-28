@@ -59,10 +59,27 @@ def main(*, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
         prompt = descriptor.get("prompt")
         model = descriptor.get("model")
         provider = descriptor.get("provider")
+        benchmark_kind = descriptor.get("benchmark_kind", "tool_result")
+        if benchmark_kind not in {"tool_result", "skill_index"}:
+            raise ValueError("unsupported benchmark kind")
         variant = descriptor.get("variant", "baseline")
-        if variant not in {"baseline", "lite"}:
+        allowed_variants = (
+            {"baseline", "creative_compact"}
+            if benchmark_kind == "skill_index"
+            else {"baseline", "lite"}
+        )
+        if variant not in allowed_variants:
             raise ValueError("unsupported benchmark variant")
         fixture_id = descriptor.get("fixture_id")
+        expected_skill = descriptor.get("expected_skill")
+        if benchmark_kind == "skill_index" and (
+            not isinstance(expected_skill, str)
+            or not expected_skill
+            or len(expected_skill) > 64
+        ):
+            raise ValueError("skill-index expected skill required")
+        if benchmark_kind == "skill_index" and fixture_id is not None:
+            raise ValueError("skill-index benchmark does not accept fixtures")
         if variant == "lite" and not isinstance(fixture_id, str):
             raise ValueError("lite benchmark fixture required")
         fixture_result = None
@@ -85,17 +102,32 @@ def main(*, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
         # Providers and agent initialization may emit diagnostics; stdout is a
         # single-record protocol and diagnostics can contain private context.
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            _response, result = run_internal_benchmark_child(
-                prompt, model=model, provider=provider,
-                benchmark_conversation_history=benchmark_history,
-            )
+            run_kwargs: dict[str, object] = {
+                "model": model,
+                "provider": provider,
+                "benchmark_conversation_history": benchmark_history,
+            }
+            if benchmark_kind == "skill_index":
+                run_kwargs["benchmark_skill_index_variant"] = variant
+            _response, result = run_internal_benchmark_child(prompt, **run_kwargs)
+        catalogue_identity = None
+        if benchmark_kind == "skill_index":
+            catalogue_identity = result.get("benchmark_catalogue_identity")
+            if not isinstance(catalogue_identity, str) or not catalogue_identity:
+                raise ValueError("missing skill-index catalogue attestation")
+            if result.get("benchmark_isolation_attested") is not True:
+                raise ValueError("missing skill-index isolation attestation")
         receipt: dict[str, object] = {
             "protocol_version": _PROTOCOL_VERSION,
             "isolation_attested": True,
-            "candidate_attested": fixture_result is not None,
-            "representation_applied": benchmark_history is not None,
+            "candidate_attested": fixture_result is not None or variant == "creative_compact",
+            "representation_applied": benchmark_history is not None or benchmark_kind == "skill_index",
             "result": _safe_result(result),
         }
+        if catalogue_identity is not None:
+            receipt["catalogue_identity"] = catalogue_identity
+        if benchmark_kind == "skill_index":
+            receipt["quality_passed"] = expected_skill in _response
         code = 0
     except Exception as exc:
         receipt = _failure_receipt(

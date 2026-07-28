@@ -3,9 +3,15 @@
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from agent.system_prompt import build_system_prompt, build_system_prompt_parts
+import pytest
+
+from agent.system_prompt import (
+    apply_full_skill_index_override,
+    build_system_prompt,
+    build_system_prompt_parts,
+)
 
 
 def _make_agent(**overrides):
@@ -82,6 +88,160 @@ def _prompt_parts(agent):
         return build_system_prompt_parts(agent)
 
 
+
+
+def test_two_tier_policy_reaches_rendered_system_prompt(monkeypatch, tmp_path):
+    skill_dir = tmp_path / "skills" / "office" / "xlsx"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: xlsx\ndescription: Excel formulas and CSV\n---\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from agent.prompt_builder import clear_skills_system_prompt_cache
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    agent = _make_agent(
+        valid_tool_names=["skills_list", "skill_view", "skill_manage"],
+        _skill_index_compaction={
+            "enabled": True,
+            "categories": ["office"],
+            "skill_tags": {"xlsx": ["Excel", "CSV"]},
+        },
+    )
+    stable = _stable_prompt(agent)
+    assert "office [compact]: xlsx — Excel, CSV" in stable
+    assert "Excel formulas and CSV" not in stable
+
+
+def test_two_tier_default_policy_keeps_full_description(monkeypatch, tmp_path):
+    skill_dir = tmp_path / "skills" / "office" / "xlsx"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: xlsx\ndescription: Excel formulas and CSV\n---\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from agent.prompt_builder import clear_skills_system_prompt_cache
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    stable = _stable_prompt(_make_agent(valid_tool_names=["skills_list", "skill_view"]))
+    assert "xlsx: Excel formulas and CSV" in stable
+    assert "[compact]" not in stable
+
+
+def test_two_tier_missing_tag_falls_back_to_full_category(monkeypatch, tmp_path):
+    for name, description in (("xlsx", "Excel formulas"), ("pdf", "PDF forms")):
+        skill_dir = tmp_path / "skills" / "office" / name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from agent.prompt_builder import clear_skills_system_prompt_cache
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    agent = _make_agent(
+        valid_tool_names=["skills_list", "skill_view"],
+        _skill_index_compaction={"enabled": True, "categories": ["office"], "skill_tags": {"xlsx": ["Excel"]}},
+    )
+    stable = _stable_prompt(agent)
+    assert "xlsx: Excel formulas" in stable and "pdf: PDF forms" in stable
+    assert "office [compact]" not in stable
+
+
+def test_two_tier_invalid_policy_keeps_full_description(monkeypatch, tmp_path):
+    skill_dir = tmp_path / "skills" / "office" / "xlsx"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: xlsx\ndescription: Excel formulas\n---\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from agent.prompt_builder import clear_skills_system_prompt_cache
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    agent = _make_agent(valid_tool_names=["skills_list", "skill_view"], _skill_index_compaction={"enabled": True, "categories": "office"})
+    stable = _stable_prompt(agent)
+    assert "xlsx: Excel formulas" in stable
+    assert "[compact]" not in stable
+
+
+def test_two_tier_force_full_index_override_is_byte_identical(monkeypatch, tmp_path):
+    skill_dir = tmp_path / "skills" / "office" / "xlsx"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: xlsx\ndescription: Excel formulas\n---\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from agent.prompt_builder import clear_skills_system_prompt_cache
+    clear_skills_system_prompt_cache(clear_snapshot=True)
+    full = _stable_prompt(_make_agent(valid_tool_names=["skills_list", "skill_view"]))
+    policy = {"enabled": True, "categories": ["office"], "skill_tags": {"xlsx": ["Excel"]}}
+    forced = _stable_prompt(_make_agent(valid_tool_names=["skills_list", "skill_view"], _skill_index_compaction=policy, _force_full_skill_index=True))
+    assert forced == full
+
+
+def test_full_index_override_rebuilds_and_persists_session_prompt():
+    db = MagicMock()
+    agent = _make_agent(
+        _force_full_skill_index=False,
+        _cached_system_prompt="OLD",
+        _cached_system_prompt_static="OLD_STATIC",
+        _session_db=db,
+        session_id="session-1",
+        _build_system_prompt=MagicMock(return_value="FULL"),
+    )
+    assert apply_full_skill_index_override(agent, True, system_message="message") == "FULL"
+    assert agent._force_full_skill_index is True
+    assert agent._cached_system_prompt == "FULL"
+    db.update_system_prompt.assert_called_once_with("session-1", "FULL")
+    agent._build_system_prompt.assert_called_once_with("message")
+
+
+def test_full_index_override_rolls_back_when_prompt_build_fails():
+    db = MagicMock()
+    build_error = RuntimeError("build failed")
+    agent = _make_agent(
+        _force_full_skill_index=True,
+        _cached_system_prompt="OLD",
+        _cached_system_prompt_static="OLD_STATIC",
+        _session_db=db,
+        session_id="session-1",
+        _build_system_prompt=MagicMock(side_effect=build_error),
+    )
+
+    with pytest.raises(RuntimeError, match="build failed"):
+        apply_full_skill_index_override(agent, False)
+
+    assert agent._force_full_skill_index is True
+    assert agent._cached_system_prompt == "OLD"
+    assert agent._cached_system_prompt_static == "OLD_STATIC"
+    db.update_system_prompt.assert_not_called()
+
+
+def test_full_index_override_rolls_back_when_session_persistence_fails():
+    persist_error = RuntimeError("persistence failed")
+    db = MagicMock()
+    db.update_system_prompt.side_effect = persist_error
+    agent = _make_agent(
+        _force_full_skill_index=False,
+        _cached_system_prompt="OLD",
+        _cached_system_prompt_static="OLD_STATIC",
+        _session_db=db,
+        session_id="session-1",
+        _build_system_prompt=MagicMock(return_value="FULL"),
+    )
+
+    with pytest.raises(RuntimeError, match="persistence failed"):
+        apply_full_skill_index_override(agent, True)
+
+    assert agent._force_full_skill_index is False
+    assert agent._cached_system_prompt == "OLD"
+    assert agent._cached_system_prompt_static == "OLD_STATIC"
+    db.update_system_prompt.assert_called_once_with("session-1", "FULL")
+
+
+def test_full_index_override_disable_rebuilds_and_persists_default_rendering():
+    db = MagicMock()
+    agent = _make_agent(
+        _force_full_skill_index=True,
+        _cached_system_prompt="COMPACT",
+        _cached_system_prompt_static="COMPACT_STATIC",
+        _session_db=db,
+        session_id="session-1",
+        _build_system_prompt=MagicMock(return_value="DEFAULT_FULL"),
+    )
+
+    assert apply_full_skill_index_override(agent, False) == "DEFAULT_FULL"
+    assert agent._force_full_skill_index is False
+    assert agent._cached_system_prompt == "DEFAULT_FULL"
+    db.update_system_prompt.assert_called_once_with("session-1", "DEFAULT_FULL")
+
+
 def _init_code_repo(path):
     """A git repo that actually holds code — the coding posture requires a source
     file (or manifest), not a bare ``.git`` (a prose/notes repo stays general)."""
@@ -145,7 +305,7 @@ def test_coding_prompt_preserves_legacy_workspace_order(monkeypatch):
 
     expected_profile = (
         "Active Hermes profile: default. Other profiles (if any) live "
-        "under /hermes/profiles/<name>/. Each profile has its own skills/, "
+        "under " + str(Path("/hermes")) + "/profiles/<name>/. Each profile has its own skills/, "
         "plugins/, cron/, and memories/ that affect a different session than "
         "this one. Do not modify another profile's skills/plugins/cron/memories "
         "unless the user explicitly directs you to."

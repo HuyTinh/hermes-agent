@@ -318,10 +318,29 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
             )
         except Exception:
             _compact_cats = frozenset()
+        _force_full_index = getattr(agent, "_force_full_skill_index", False) is True
+        if _force_full_index:
+            _compact_cats = frozenset()
+        _two_tier_cats = frozenset()
+        _two_tier_tags: dict[str, tuple[str, ...]] | None = None
+        try:
+            from agent.skill_index_compaction import resolve_compact_categories, resolve_compact_skill_tags
+
+            _policy = {} if _force_full_index else getattr(agent, "_skill_index_compaction", {})
+            _two_tier_cats = resolve_compact_categories({"agent": {"skill_index_compaction": _policy}})
+            _two_tier_tags = resolve_compact_skill_tags({"agent": {"skill_index_compaction": _policy}})
+        except Exception:
+            _two_tier_cats = frozenset()
+            _two_tier_tags = None
+        # The two modes deliberately do not merge: coding-focus retains its
+        # established names-only semantics; an explicit two-tier policy owns
+        # its opt-in categories and fails closed to full descriptions.
+        _render_cats = _two_tier_cats or _compact_cats
         skills_prompt = _r.build_skills_system_prompt(
             available_tools=agent.valid_tool_names,
             available_toolsets=avail_toolsets,
-            compact_categories=_compact_cats or None,
+            compact_categories=_render_cats or None,
+            compact_skill_tags=_two_tier_tags if _two_tier_cats else None,
         )
     else:
         skills_prompt = ""
@@ -583,6 +602,34 @@ def invalidate_system_prompt(agent: Any) -> None:
     agent._cached_system_prompt_static = None
     if agent._memory_store:
         agent._memory_store.load_from_disk()
+
+
+
+
+def apply_full_skill_index_override(
+    agent: Any, enabled: bool, *, system_message: Optional[str] = None
+) -> str:
+    """Atomically switch the session-local full-index override and prompt snapshot.
+
+    The override never mutates config. A persistence failure restores the prior
+    in-memory state and raises, so continued sessions cannot silently retain a
+    stale DB prompt.
+    """
+    prior_override = getattr(agent, "_force_full_skill_index", False)
+    prior_prompt = getattr(agent, "_cached_system_prompt", None)
+    prior_static = getattr(agent, "_cached_system_prompt_static", None)
+    agent._force_full_skill_index = enabled is True
+    try:
+        rebuilt = agent._build_system_prompt(system_message)
+        agent._cached_system_prompt = rebuilt
+        if agent._session_db:
+            agent._session_db.update_system_prompt(agent.session_id, rebuilt)
+        return rebuilt
+    except Exception:
+        agent._force_full_skill_index = prior_override
+        agent._cached_system_prompt = prior_prompt
+        agent._cached_system_prompt_static = prior_static
+        raise
 
 
 def reconstruct_static_prefix(
