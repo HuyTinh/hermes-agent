@@ -35,4 +35,6 @@ def test_cmd_update_rejects_direct_call_when_guard_is_active(monkeypatch, capsys
         main.cmd_update(SimpleNamespace(check=True, branch=None))
 
     assert exc_info.value.code == 64
-    assert "hermes safe-update" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "hermes-safe-update" in output
+    assert "hermes safe-update" not in output

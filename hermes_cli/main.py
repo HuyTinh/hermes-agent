@@ -9096,7 +9096,7 @@ def cmd_update(args):
     )
 
     if _safe_update_guard_blocks_direct_update():
-        print("Direct `hermes update` is blocked by updates.safe_update_guard. Use `hermes safe-update` instead.")
+        print("Direct `hermes update` is blocked by updates.safe_update_guard. Use `hermes-safe-update` instead.")
         sys.exit(64)
 
     if is_managed():
