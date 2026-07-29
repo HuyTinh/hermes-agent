@@ -13,6 +13,7 @@ from typing import Optional
 
 from agent.file_safety import get_read_block_error
 from tools.binary_extensions import has_binary_extension
+from tools.repo_symbol_index import SymbolResolutionError, index_file, index_workspace, resolve_symbol
 from tools.file_operations import (
     ShellFileOperations,
     normalize_read_pagination,
@@ -1262,8 +1263,77 @@ def clear_file_ops_cache(task_id: str = None):
             _file_ops_cache.clear()
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str = "default") -> str:
-    """Read a file with pagination and line numbers."""
+def _read_file_symbol(
+    path: str,
+    symbol: str,
+    *,
+    task_id: str,
+) -> str:
+    """Resolve a local declaration then delegate its exact line range to read_file.
+
+    The selector is intentionally local-only. Remote/container files have no
+    safe host-side source parser, so their existing byte-exact pagination path
+    remains unchanged. A directory selector is permitted only for the active
+    workspace root; this bounds indexing and prevents a read tool from walking
+    arbitrary directories.
+    """
+
+    if _terminal_env_type_for_task(task_id) != "local":
+        return json.dumps({
+            "error": "symbol selection is available only for local workspaces; use offset and limit for remote/container files."
+        })
+    try:
+        resolved = _resolve_path_for_task(path, task_id)
+        if not isinstance(resolved, Path):
+            return json.dumps({"error": "symbol selection requires a local filesystem path."})
+        if _is_blocked_device(path, base_dir=str(_resolve_base_dir(task_id))):
+            return json.dumps({"error": f"Cannot read '{path}': this is a blocked device file."})
+        block_error = get_read_block_error(str(resolved))
+        if block_error:
+            return json.dumps({"error": block_error})
+        if resolved.is_dir():
+            workspace = _authoritative_workspace_root(task_id)
+            if not workspace or resolved.resolve() != Path(workspace).resolve():
+                return json.dumps({
+                    "error": "A directory path with symbol= must be the active workspace root. Pass a file path to select within one file."
+                })
+            symbols = index_workspace(resolved)
+        else:
+            if has_binary_extension(str(resolved)):
+                return json.dumps({"error": f"Cannot select a symbol from binary file '{path}'."})
+            symbols = index_file(resolved)
+        selected = resolve_symbol(symbols, symbol)
+    except (OSError, SymbolResolutionError) as exc:
+        return json.dumps({"error": str(exc)})
+
+    result = json.loads(
+        read_file_tool(
+            str(resolved / selected.relative_path if resolved.is_dir() else resolved),
+            offset=selected.start_line,
+            limit=selected.end_line - selected.start_line + 1,
+            task_id=task_id,
+        )
+    )
+    if "error" not in result:
+        result["symbol"] = {
+            "qualified_name": selected.qualified_name,
+            "kind": selected.kind,
+            "start_line": selected.start_line,
+            "end_line": selected.end_line,
+        }
+    return json.dumps(result, ensure_ascii=False)
+
+
+def read_file_tool(
+    path: str,
+    offset: int = 1,
+    limit: int = 500,
+    task_id: str = "default",
+    symbol: str | None = None,
+) -> str:
+    """Read a file with pagination and line numbers, or one local declaration by symbol."""
+    if symbol:
+        return _read_file_symbol(path, symbol, task_id=task_id)
     try:
         offset, limit = normalize_read_pagination(offset, limit)
 
@@ -2167,7 +2237,8 @@ READ_FILE_SCHEMA = {
         "properties": {
             "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 2000, max: 2000). Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": 2000, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 500, max: 2000)", "default": 500, "maximum": 2000},
+            "symbol": {"type": "string", "description": "Optional local-source declaration name (for example `Class.method`). When set, reads only that declaration; for a workspace-wide lookup, path must be the active workspace root. Unavailable for remote/container paths."}
         },
         "required": ["path"]
     }
@@ -2265,7 +2336,13 @@ SEARCH_FILES_SCHEMA = {
 
 def _handle_read_file(args, **kw):
     tid = kw.get("task_id") or "default"
-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", 500), task_id=tid)
+    return read_file_tool(
+        path=args.get("path", ""),
+        offset=args.get("offset", 1),
+        limit=args.get("limit", 500),
+        symbol=args.get("symbol"),
+        task_id=tid,
+    )
 
 
 def _handle_write_file(args, **kw):
