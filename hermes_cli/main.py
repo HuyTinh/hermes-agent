@@ -11967,6 +11967,16 @@ def main():
         "(matched by path substring or basename).",
     )
 
+    sessions_archived = sessions_subparsers.add_parser(
+        "archived", help="List archived sessions as metadata only"
+    )
+    sessions_archived.add_argument(
+        "--source", help="Filter by source (cli, telegram, discord, etc.)"
+    )
+    sessions_archived.add_argument(
+        "--limit", type=int, default=20, help="Max archived sessions to show"
+    )
+
     def _add_session_filter_args(p, default_older_help):
         p.add_argument(
             "--older-than",
@@ -12148,6 +12158,16 @@ def main():
     )
     sessions_delete.add_argument("session_id", help="Session ID to delete")
     sessions_delete.add_argument(
+        "--yes", "-y", action="store_true", help="Skip confirmation"
+    )
+
+    sessions_unarchive = sessions_subparsers.add_parser(
+        "unarchive", help="Restore one archived session without exporting it"
+    )
+    sessions_unarchive.add_argument(
+        "session_id", help="Archived session ID or unique prefix"
+    )
+    sessions_unarchive.add_argument(
         "--yes", "-y", action="store_true", help="Skip confirmation"
     )
 

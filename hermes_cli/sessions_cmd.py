@@ -236,7 +236,25 @@ def cmd_sessions(args, sessions_parser=None):
     _source = getattr(args, "source", None)
     _exclude = None if _source else ["tool"]
 
-    if action == "list":
+    if action == "archived":
+        sessions = db.list_archived_session_metadata(
+            source=getattr(args, "source", None),
+            exclude_sources=_exclude,
+            limit=getattr(args, "limit", 20),
+        )
+        if not sessions:
+            print("No archived sessions found.")
+            return
+        print(f"{'Last Active':<20} {'Source':<10} {'Messages':>8}  ID")
+        print("─" * 78)
+        for session in sessions:
+            print(
+                f"{_relative_time(session.get('last_active')):<20} "
+                f"{session.get('source', '-'):<10} "
+                f"{int(session.get('message_count') or 0):>8}  {session['id']}"
+            )
+
+    elif action == "list":
         from hermes_state import workspace_key as _ws_key
 
         sessions = db.list_sessions_rich(
@@ -793,6 +811,22 @@ def cmd_sessions(args, sessions_parser=None):
             print(f"Deleted session '{resolved_session_id}'.")
         else:
             print(f"Session '{args.session_id}' not found.")
+
+    elif action == "unarchive":
+        resolved_session_id = db.resolve_session_id(args.session_id)
+        if not resolved_session_id:
+            print(f"Session '{args.session_id}' not found.")
+            return
+        if not args.yes:
+            if not _confirm_prompt(
+                f"Restore archived session '{resolved_session_id}'? [y/N] "
+            ):
+                print("Cancelled.")
+                return
+        if db.set_session_archived(resolved_session_id, False):
+            print(f"Restored archived session '{resolved_session_id}'.")
+        else:
+            print(f"Could not restore session '{args.session_id}'.")
 
     elif action in ("prune", "archive"):
         from hermes_cli.session_filters import (

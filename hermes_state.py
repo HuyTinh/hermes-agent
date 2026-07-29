@@ -5243,6 +5243,48 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         rowcount = self._execute_write(_do)
         return rowcount > 0
 
+    def list_archived_session_metadata(
+        self,
+        source: str = None,
+        exclude_sources: Optional[List[str]] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """List archived, user-visible sessions without selecting session content.
+
+        The result contains only ``id``, ``source``, ``last_active``, and
+        ``message_count``. It deliberately does not select a title, preview,
+        workspace, model, prompt, or message body, so lifecycle tooling can
+        prove an archive exists without reading transcript-bearing fields.
+        """
+        where_clauses = [
+            "s.archived = 1",
+            _LISTABLE_CHILD_SQL,
+            f"{_delegate_from_json('s.model_config')} IS NULL",
+        ]
+        params: List[Any] = []
+        if source:
+            where_clauses.append("s.source = ?")
+            params.append(source)
+        if exclude_sources:
+            placeholders = ",".join("?" for _ in exclude_sources)
+            where_clauses.append(f"s.source NOT IN ({placeholders})")
+            params.extend(exclude_sources)
+
+        query = f"""
+            SELECT s.id, s.source, s.message_count,
+                   COALESCE(
+                       (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id),
+                       s.started_at
+                   ) AS last_active
+            FROM sessions s
+            WHERE {' AND '.join(where_clauses)}
+            ORDER BY last_active DESC, s.started_at DESC, s.id DESC
+            LIMIT ?
+        """
+        params.append(max(1, int(limit)))
+        with self._read_ctx() as conn:
+            return [dict(row) for row in conn.execute(query, params).fetchall()]
+
     def set_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """Pin or unpin a session (and its whole compression lineage).
 
