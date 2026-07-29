@@ -25,6 +25,7 @@ Usage:
     result = file_ops.search("TODO", path=".", file_glob="*.py")
 """
 
+import json
 import os
 import re
 import difflib
@@ -503,8 +504,9 @@ class FileOperations(ABC):
     @abstractmethod
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
-               output_mode: str = "content", context: int = 0) -> SearchResult:
-        """Search for content or files."""
+               output_mode: str = "content", context: int = 0,
+               language: Optional[str] = None) -> SearchResult:
+        """Search for text, files, or a syntax-tree pattern."""
         ...
 
 
@@ -2146,19 +2148,21 @@ class ShellFileOperations(FileOperations):
     
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
-               output_mode: str = "content", context: int = 0) -> SearchResult:
+               output_mode: str = "content", context: int = 0,
+               language: Optional[str] = None) -> SearchResult:
         """
         Search for content or files.
         
         Args:
             pattern: Regex (for content) or glob pattern (for files)
             path: Directory/file to search (default: cwd)
-            target: "content" (grep) or "files" (glob)
+            target: "content" (grep), "files" (glob), or "ast" (ast-grep)
             file_glob: File pattern filter for content search (e.g., "*.py")
             limit: Max results (default 50)
             offset: Skip first N results
             output_mode: "content", "files_only", or "count"
-            context: Lines of context around matches
+            context: Lines of context around text matches
+            language: ast-grep language for target="ast" (for example "python")
         
         Returns:
             SearchResult with matches or file list
@@ -2212,9 +2216,96 @@ class ShellFileOperations(FileOperations):
         
         if target == "files":
             return self._search_files(pattern, path, limit, offset)
+        if target == "ast":
+            return self._search_with_ast_grep(
+                pattern, path, file_glob, limit, offset, output_mode, language,
+            )
         else:
             return self._search_content(pattern, path, file_glob, limit, offset, 
                                         output_mode, context)
+
+    def _search_with_ast_grep(self, pattern: str, path: str,
+                              file_glob: Optional[str], limit: int, offset: int,
+                              output_mode: str, language: Optional[str]) -> SearchResult:
+        """Search syntax trees with ast-grep and normalize its JSONL output."""
+        if not language:
+            return SearchResult(
+                error="Structural search requires 'language' (for example 'python' or 'typescript')."
+            )
+        if not self._has_command("ast-grep"):
+            return SearchResult(
+                error="Structural search requires ast-grep. Install it with 'cargo install ast-grep --locked'."
+            )
+
+        # Ask ast-grep for line-delimited JSON so matches can be parsed without
+        # depending on human-oriented color/output formatting.  Do not add
+        # --no-ignore or --follow: the safe default mirrors ripgrep's traversal.
+        fetch_limit = limit + offset
+        cmd_parts = [
+            "ast-grep", "run", "--lang", self._escape_shell_arg(language),
+            "--pattern", self._escape_shell_arg(pattern), "--json=stream",
+        ]
+        if file_glob:
+            cmd_parts.extend(["--globs", self._escape_shell_arg(file_glob)])
+        # ast-grep.exe is a native Windows program. Unlike Git-Bash tools, it
+        # does not understand /c/... paths, so preserve a Windows drive path.
+        ast_path = path
+        if re.match(r"^[A-Za-z]:[\\/]", ast_path):
+            ast_path = ast_path.replace("\\", "/")
+            cmd_parts.append("'" + ast_path.replace("'", "'\"'\"'") + "'")
+        else:
+            cmd_parts.append(self._escape_shell_arg(ast_path))
+        # ast-grep 0.45 has no max-results flag. JSON stream emits one object
+        # per line, so head preserves complete records while bounding output.
+        command = "set -o pipefail; " + " ".join(cmd_parts) + f" | head -n {fetch_limit}"
+        result = self._exec(command, timeout=60)
+        stdout, limit_reason = _search_stdout_and_limit(result)
+        if result.exit_code not in {0, 1}:
+            return SearchResult(
+                error=f"Structural search failed: {stdout.strip() or 'ast-grep error'}"
+            )
+
+        matches: list[SearchMatch] = []
+        parse_errors: list[str] = []
+        for line in stdout.splitlines():
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+                location = item["range"]["start"]
+                matches.append(SearchMatch(
+                    path=item["file"],
+                    line_number=int(location["line"]) + 1,
+                    content=str(item.get("text", ""))[:500],
+                ))
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                parse_errors.append(str(exc))
+
+        if parse_errors and not matches:
+            return SearchResult(error="Structural search returned unparseable output")
+
+        if output_mode == "files_only":
+            files = list(dict.fromkeys(match.path for match in matches))
+            return SearchResult(
+                files=files[offset:offset + limit], total_count=len(files),
+                truncated=len(files) > offset + limit or bool(limit_reason),
+                limit_reason=limit_reason,
+            )
+        if output_mode == "count":
+            counts: Dict[str, int] = {}
+            for match in matches:
+                counts[match.path] = counts.get(match.path, 0) + 1
+            return SearchResult(
+                counts=counts, total_count=sum(counts.values()),
+                truncated=len(matches) >= fetch_limit or bool(limit_reason),
+                limit_reason=limit_reason,
+            )
+
+        return SearchResult(
+            matches=matches[offset:offset + limit], total_count=len(matches),
+            truncated=len(matches) >= fetch_limit or bool(limit_reason),
+            limit_reason=limit_reason,
+        )
     
     def _try_multi_path_search(self, pattern: str, path: str, target: str,
                                file_glob: Optional[str], limit: int, offset: int,

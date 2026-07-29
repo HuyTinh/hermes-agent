@@ -422,6 +422,53 @@ class TestSearchPathValidation:
         assert result.error is not None
         assert "search failed" in result.error.lower() or "Search error" in result.error
 
+    def test_structural_search_requires_language(self, mock_env):
+        mock_env.execute.return_value = {"output": "exists", "returncode": 0}
+        ops = ShellFileOperations(mock_env)
+        result = ops.search("print($$$ARGS)", path="/some/path", target="ast")
+        assert result.error == "Structural search requires 'language' (for example 'python' or 'typescript')."
+
+    def test_structural_search_parses_jsonl(self, mock_env):
+        payload = (
+            '{"text":"print(value)","range":{"start":{"line":6}},"file":"src/app.py"}\n'
+            '{"text":"print(other)","range":{"start":{"line":11}},"file":"src/app.py"}\n'
+        )
+
+        def side_effect(command, **kwargs):
+            if "test -e" in command:
+                return {"output": "exists", "returncode": 0}
+            if "command -v" in command:
+                return {"output": "yes", "returncode": 0}
+            if "ast-grep run" in command:
+                return {"output": payload, "returncode": 0}
+            return {"output": "", "returncode": 0}
+
+        mock_env.execute.side_effect = side_effect
+        ops = ShellFileOperations(mock_env)
+        result = ops.search("print($$$ARGS)", path="src", target="ast", language="python")
+        assert [(match.path, match.line_number, match.content) for match in result.matches] == [
+            ("src/app.py", 7, "print(value)"),
+            ("src/app.py", 12, "print(other)"),
+        ]
+
+    def test_structural_search_preserves_native_windows_path(self, mock_env):
+        commands = []
+
+        def side_effect(command, **kwargs):
+            commands.append(command)
+            if "test -e" in command:
+                return {"output": "exists", "returncode": 0}
+            if "command -v" in command:
+                return {"output": "yes", "returncode": 0}
+            return {"output": "", "returncode": 1}
+
+        mock_env.execute.side_effect = side_effect
+        ops = ShellFileOperations(mock_env)
+        ops.search("print($$$ARGS)", path=r"C:\work\app.py", target="ast", language="python")
+        ast_command = next(command for command in commands if "ast-grep run" in command)
+        assert "'C:/work/app.py'" in ast_command
+        assert "'/c/work/app.py'" not in ast_command
+
 
 class TestSearchFilesFallbackHiddenPaths:
     def _make_env(self):
