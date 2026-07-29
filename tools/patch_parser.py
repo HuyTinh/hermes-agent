@@ -246,6 +246,23 @@ def _count_occurrences(text: str, pattern: str) -> int:
     return count
 
 
+def _syntax_validation_error(
+    path: str, content: str, pre_content: str | None = None
+) -> str | None:
+    """Return an error only when a supported candidate newly fails parsing."""
+    from tools.syntax_validation import validate_syntax
+
+    result = validate_syntax(path, content)
+    if result.status != "invalid":
+        return None
+    if pre_content is not None and validate_syntax(path, pre_content).status == "invalid":
+        return None
+    location = ""
+    if result.line is not None:
+        location = f" (line {result.line}, column {result.column})"
+    return f"{path}: syntax validation failed{location}: {result.diagnostic}"
+
+
 def _validate_operations(
     operations: List[PatchOperation],
     file_ops: Any,
@@ -302,7 +319,10 @@ def _validate_operations(
                     continue
                 real_change_count += 1
                 if not search_lines:
-                    # Addition-only hunk: validate context hint uniqueness
+                    # Addition-only hunks must be simulated too: otherwise the
+                    # syntax preflight validates the old source while phase 2
+                    # inserts potentially invalid text.
+                    insert_text = '\n'.join(added_lines)
                     if hunk.context_hint:
                         occurrences = _count_occurrences(simulated, hunk.context_hint)
                         if occurrences == 0:
@@ -310,12 +330,22 @@ def _validate_operations(
                                 f"{op.file_path}: addition-only hunk context hint "
                                 f"'{hunk.context_hint}' not found"
                             )
-                        elif occurrences > 1:
+                            continue
+                        if occurrences > 1:
                             errors.append(
                                 f"{op.file_path}: addition-only hunk context hint "
                                 f"'{hunk.context_hint}' is ambiguous "
                                 f"({occurrences} occurrences)"
                             )
+                            continue
+                        hint_pos = simulated.find(hunk.context_hint)
+                        eol = simulated.find('\n', hint_pos)
+                        if eol != -1:
+                            simulated = simulated[:eol + 1] + insert_text + '\n' + simulated[eol + 1:]
+                        else:
+                            simulated = simulated + '\n' + insert_text
+                    else:
+                        simulated = simulated.rstrip('\n') + '\n' + insert_text + '\n'
                     continue
 
                 search_pattern = '\n'.join(search_lines)
@@ -353,6 +383,23 @@ def _validate_operations(
             # Record the post-update content so a later op (e.g. a MOVE of this
             # file) sees the edited version in the overlay.
             pending_content[op.file_path] = simulated
+
+            syntax_error = _syntax_validation_error(
+                op.file_path, simulated, pre_content=content
+            )
+            if syntax_error:
+                errors.append(syntax_error)
+
+        elif op.operation == OperationType.ADD:
+            content = "\n".join(
+                line.content
+                for hunk in op.hunks
+                for line in hunk.lines
+                if line.prefix == "+"
+            )
+            syntax_error = _syntax_validation_error(op.file_path, content)
+            if syntax_error:
+                errors.append(syntax_error)
 
         elif op.operation == OperationType.DELETE:
             _content, read_err = _read(op.file_path)

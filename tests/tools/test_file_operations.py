@@ -602,6 +602,33 @@ class TestPatchReplacePostWriteVerification:
         assert "could not re-read" in result.error.lower()
 
 
+class TestPatchReplaceSyntaxValidation:
+    def test_rejects_invalid_python_candidate_before_write(self, mock_env):
+        state = {"content": "def run():\n    return 1\n"}
+
+        def side_effect(command, stdin_data=None, **kwargs):
+            if stdin_data is not None:
+                state["content"] = stdin_data
+                return {"output": "", "returncode": 0}
+            if command.startswith("cat "):
+                return {"output": state["content"], "returncode": 0}
+            if command.startswith("mkdir "):
+                return {"output": "", "returncode": 0}
+            if command.startswith("wc -c"):
+                return {"output": str(len(state["content"].encode())), "returncode": 0}
+            return {"output": "", "returncode": 0}
+
+        mock_env.execute.side_effect = side_effect
+        ops = ShellFileOperations(mock_env)
+
+        result = ops.patch_replace("/tmp/test/example.py", "return 1", "return (")
+
+        assert result.success is False
+        assert result.error is not None
+        assert "syntax validation failed" in result.error.lower()
+        assert state["content"] == "def run():\n    return 1\n"
+
+
 # =========================================================================
 # Git baseline check for write_file warning
 # =========================================================================

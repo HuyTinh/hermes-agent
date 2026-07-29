@@ -1713,6 +1713,22 @@ class ShellFileOperations(FileOperations):
         if file_ending:
             new_content = _normalize_line_endings(new_content, file_ending)
 
+        # Reject a newly introduced parse error before mutating the file.  The
+        # validator is intentionally side-effect-free and returns ``skipped``
+        # for unsupported languages or unavailable parsers, preserving the
+        # existing write/lint path in those cases.
+        from tools.syntax_validation import validate_syntax
+        pre_syntax = validate_syntax(path, content)
+        candidate_syntax = validate_syntax(path, new_content)
+        if candidate_syntax.status == "invalid" and pre_syntax.status != "invalid":
+            location = ""
+            if candidate_syntax.line is not None:
+                location = f" (line {candidate_syntax.line}, column {candidate_syntax.column})"
+            return PatchResult(error=(
+                f"Syntax validation failed for {path}{location}: "
+                f"{candidate_syntax.diagnostic}"
+            ))
+
         # Write back
         write_result = self.write_file(path, new_content)
         if write_result.error:
