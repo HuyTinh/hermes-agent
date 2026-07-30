@@ -822,6 +822,7 @@ def cmd_sessions(args, sessions_parser=None):
                 f"Restore archived session '{resolved_session_id}'? [y/N] "
             ):
                 print("Cancelled.")
+                db.close()
                 return
         if db.set_session_archived(resolved_session_id, False):
             print(f"Restored archived session '{resolved_session_id}'.")
