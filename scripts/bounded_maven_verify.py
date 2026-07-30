@@ -35,7 +35,8 @@ _MAX_REPORT_FILES = 2048
 _MAX_REPORT_BYTES = 16 * 1024 * 1024
 _MAX_TOTAL_REPORT_BYTES = 64 * 1024 * 1024
 _MAX_TESTCASES = 200_000
-_MAX_XML_DEPTH = 256
+_MAX_XML_NODES = 400_000
+_MAX_XML_DEPTH = 64
 _PREVIEW_CHARS = 160
 
 
@@ -45,6 +46,50 @@ class _ReportTooLarge(ValueError):
 
 class _ReportBudgetExceeded(ValueError):
     pass
+
+
+class _InvalidReport(ValueError):
+    pass
+
+
+class _ForbiddenXml(ValueError):
+    pass
+
+
+class _ReportChanged(ValueError):
+    pass
+
+
+class _ReportProcessingError(Exception):
+    """Carry consumed resource counts when snapshot processing fails."""
+
+    def __init__(
+        self,
+        copied_size: int,
+        cause: Exception,
+        *,
+        testcase_count: int = 0,
+        node_count: int = 0,
+    ) -> None:
+        super().__init__(str(cause))
+        self.copied_size = copied_size
+        self.testcase_count = testcase_count
+        self.node_count = node_count
+        self.cause = cause
+
+
+class _ValidatedXmlCopy:
+    __slots__ = ("stream", "size", "digest")
+
+    def __init__(
+        self,
+        stream: tempfile.SpooledTemporaryFile[bytes],
+        size: int,
+        digest: str,
+    ) -> None:
+        self.stream = stream
+        self.size = size
+        self.digest = digest
 
 
 def _module_root(project_dir: Path, module: str) -> Path:
@@ -119,60 +164,210 @@ def snapshot_test_reports(
     return snapshot
 
 
-def _parse_report(
-    report: Path,
-) -> tuple[dict[str, str], dict[str, int], list[tuple[str, str, bool, bool]]]:
-    """Stream one report after rejecting declarations that can expand entities."""
-    declaration_tail = b""
-    with report.open("rb") as stream:
+def _scan_xml(path: Path) -> tuple[bool, int, str]:
+    """Scan a report for forbidden declarations with a strict byte bound."""
+    overlap = b""
+    total = 0
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(64 * 1024), b""):
-            declaration = (declaration_tail + chunk).upper()
-            if b"<!DOCTYPE" in declaration or b"<!ENTITY" in declaration:
-                raise ET.ParseError("DOCTYPE and ENTITY declarations are not allowed")
-            declaration_tail = declaration[-16:]
+            total += len(chunk)
+            if total > _MAX_REPORT_BYTES:
+                raise _ReportTooLarge(str(path))
+            hasher.update(chunk)
+            candidate = (overlap + chunk).upper()
+            if b"<!DOCTYPE" in candidate or b"<!ENTITY" in candidate:
+                return True, total, hasher.hexdigest()
+            overlap = candidate[-16:]
+    return False, total, hasher.hexdigest()
 
-    root_attributes: dict[str, str] | None = None
+
+def _contains_forbidden_xml(path: Path) -> bool:
+    """Scan a bounded report for DTD/entity declarations without loading it whole."""
+    forbidden, _, _ = _scan_xml(path)
+    return forbidden
+
+
+def _validated_xml_copy(
+    path: Path,
+    *,
+    byte_budget: int,
+) -> _ValidatedXmlCopy:
+    """Copy and validate XML while preserving exact spool-byte accounting."""
+    copy = tempfile.SpooledTemporaryFile(max_size=64 * 1024, mode="w+b")
+    copied_size = 0
+    overlap = b""
+    hasher = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(64 * 1024), b""):
+                next_size = copied_size + len(chunk)
+                if next_size > _MAX_REPORT_BYTES:
+                    raise _ReportTooLarge(str(path))
+                if next_size > byte_budget:
+                    raise _ReportBudgetExceeded(
+                        "Maven XML aggregate bytes exceed limit"
+                    )
+                written = copy.write(chunk)
+                copied_size += written
+                if written != len(chunk):
+                    raise OSError("short write while snapshotting Maven XML")
+                hasher.update(chunk)
+                candidate = (overlap + chunk).upper()
+                if b"<!DOCTYPE" in candidate or b"<!ENTITY" in candidate:
+                    raise _ForbiddenXml(
+                        "DOCTYPE and ENTITY declarations are not allowed"
+                    )
+                overlap = candidate[-16:]
+        copy.seek(0)
+        return _ValidatedXmlCopy(copy, copied_size, hasher.hexdigest())
+    except Exception as cause:
+        copy.close()
+        raise _ReportProcessingError(copied_size, cause) from cause
+    except BaseException:
+        copy.close()
+        raise
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _stream_report(
+    path: Path,
+    *,
+    record_observation: bool,
+    testcase_budget: int,
+    node_budget: int,
+    byte_budget: int,
+    validated_copy: _ValidatedXmlCopy | None = None,
+) -> tuple[
+    dict[str, int],
+    dict[str, int],
+    set[tuple[str, str, bool]],
+    list[str],
+    int,
+    int,
+    int,
+]:
+    """Parse one immutable Maven report snapshot with bounded resources."""
+    snapshot = validated_copy or _validated_xml_copy(path, byte_budget=byte_budget)
+    xml_copy = snapshot.stream
+    copied_size = snapshot.size
+    copied_digest = snapshot.digest
+    declared: dict[str, int] | None = None
+    suite_name = "unknown"
     actual = {"total": 0, "failures": 0, "errors": 0, "skipped": 0}
-    cases: list[tuple[str, str, bool, bool]] = []
-    depth = 0
-    for event, element in ET.iterparse(report, events=("start", "end")):
-        if event == "start":
-            depth += 1
-            if depth > _MAX_XML_DEPTH:
-                raise _ReportBudgetExceeded("Maven XML nesting exceeds depth limit")
-            if root_attributes is None:
-                root_attributes = dict(element.attrib)
-            continue
+    observations: set[tuple[str, str, bool]] = set()
+    failed_tests: list[str] = []
+    testcase_count = 0
+    node_count = 0
+    stack: list[ET.Element] = []
+    testcase_outcomes: dict[int, set[str]] = {}
 
-        if element.tag.rsplit("}", 1)[-1] == "testcase":
-            children = {child.tag.rsplit("}", 1)[-1] for child in element}
-            failed = "failure" in children or "error" in children
-            skipped = "skipped" in children
-            actual["total"] += 1
-            actual["failures"] += "failure" in children
-            actual["errors"] += "error" in children
-            actual["skipped"] += skipped
-            cases.append(
-                (
-                    element.attrib.get(
-                        "classname",
-                        root_attributes.get("name", "unknown")
-                        if root_attributes
-                        else "unknown",
-                    ),
-                    element.attrib.get("name", "unknown"),
-                    skipped,
-                    failed,
-                )
-            )
-            if actual["total"] > _MAX_TESTCASES:
-                raise _ReportBudgetExceeded("Maven XML testcase count exceeds limit")
+    try:
+        for event, element in ET.iterparse(xml_copy, events=("start", "end")):
+            if event == "start":
+                stack.append(element)
+                node_count += 1
+                if node_count > node_budget:
+                    raise _ReportBudgetExceeded("Maven XML node count exceeds limit")
+                if len(stack) > _MAX_XML_DEPTH:
+                    raise _ReportBudgetExceeded("Maven XML nesting exceeds depth limit")
+                if declared is None:
+                    declared = {}
+                    suite_name = element.attrib.get("name", "unknown")
+                    for field, attribute in (
+                        ("total", "tests"),
+                        ("failures", "failures"),
+                        ("errors", "errors"),
+                        ("skipped", "skipped"),
+                    ):
+                        try:
+                            value = int(element.attrib[attribute])
+                        except (KeyError, ValueError) as exc:
+                            raise _InvalidReport(
+                                "Maven XML report has invalid counters"
+                            ) from exc
+                        if value < 0:
+                            raise _InvalidReport("Maven XML report has invalid counters")
+                        declared[field] = value
+                if _local_tag(element.tag) == "testcase":
+                    testcase_count += 1
+                    if testcase_count > testcase_budget:
+                        raise _ReportBudgetExceeded(
+                            "Maven XML testcase count exceeds limit"
+                        )
+                    testcase_outcomes[id(element)] = set()
+                continue
+
+            parent = stack[-2] if len(stack) > 1 else None
+            tag = _local_tag(element.tag)
+            if (
+                parent is not None
+                and _local_tag(parent.tag) == "testcase"
+                and tag in {"failure", "error", "skipped"}
+            ):
+                testcase_outcomes[id(parent)].add(tag)
+            if tag == "testcase":
+                children = testcase_outcomes.pop(id(element), set())
+                failed = "failure" in children or "error" in children
+                skipped = "skipped" in children
+                actual["total"] += 1
+                actual["failures"] += "failure" in children
+                actual["errors"] += "error" in children
+                actual["skipped"] += skipped
+                class_name = element.attrib.get("classname", suite_name)
+                case_name = element.attrib.get("name", "unknown")
+                if record_observation:
+                    observations.add((class_name, case_name, skipped))
+                if failed and len(failed_tests) < _MAX_FAILED_TESTS:
+                    failed_tests.append(f"{class_name}#{case_name}")
+
+            stack.pop()
+            if parent is not None:
+                try:
+                    parent.remove(element)
+                except ValueError:
+                    pass
             element.clear()
-        depth -= 1
 
-    if root_attributes is None:
-        raise ET.ParseError("Maven XML report has no root element")
-    return root_attributes, actual, cases
+        current_fingerprint = _report_fingerprint(path)
+    except Exception as exc:
+        raise _ReportProcessingError(
+            copied_size,
+            exc,
+            testcase_count=testcase_count,
+            node_count=node_count,
+        ) from exc
+    finally:
+        xml_copy.close()
+
+    if current_fingerprint[1:] != (copied_size, copied_digest):
+        cause = _ReportChanged("Maven XML report changed while being parsed")
+        raise _ReportProcessingError(
+            copied_size,
+            cause,
+            testcase_count=testcase_count,
+            node_count=node_count,
+        ) from cause
+    if declared is None:
+        cause = _InvalidReport("Maven XML report has no root element")
+        raise _ReportProcessingError(
+            copied_size,
+            cause,
+            testcase_count=testcase_count,
+            node_count=node_count,
+        ) from cause
+    return (
+        declared,
+        actual,
+        observations,
+        failed_tests,
+        testcase_count,
+        node_count,
+        copied_size,
+    )
 
 
 def _test_summary(
@@ -198,61 +393,99 @@ def _test_summary(
     observed_root = _module_root(project_dir, observed_module or module)
     report_dir_name = "failsafe-reports" if kind == "integration" else "surefire-reports"
     observed_report_dir = (observed_root / "target" / report_dir_name).resolve()
-    total_bytes = 0
+    total_snapshot_bytes = 0
+    stale_fingerprint_bytes = 0
     total_testcases = 0
+    total_nodes = 0
     for report in reports:
+        previous = None
         try:
-            total_bytes += report.stat().st_size
-            if total_bytes > _MAX_TOTAL_REPORT_BYTES:
-                resource_budget_exceeded = 1
-                break
-            fingerprint = _report_fingerprint(report)
+            stat = report.stat()
+            if stat.st_size > _MAX_REPORT_BYTES:
+                oversized_reports += 1
+                continue
+            if report_snapshot is not None:
+                previous = report_snapshot.get(str(report.resolve()))
+                if previous is not None and previous[:2] == (
+                    stat.st_mtime_ns,
+                    stat.st_size,
+                ):
+                    stale_fingerprint_bytes += stat.st_size
+                    if stale_fingerprint_bytes > _MAX_TOTAL_REPORT_BYTES:
+                        resource_budget_exceeded = 1
+                        break
+                    fingerprint = _report_fingerprint(report)
+                    if previous[1:] == fingerprint[1:]:
+                        continue
         except _ReportTooLarge:
             oversized_reports += 1
             continue
         except OSError:
             unreadable_reports += 1
             continue
-        if report_snapshot is not None:
-            previous = report_snapshot.get(str(report.resolve()))
-            if previous is not None and previous[1:] == fingerprint[1:]:
-                continue
+
+        record_observation = report.parent.resolve() == observed_report_dir
+        validated_copy: _ValidatedXmlCopy | None = None
         try:
-            root_attributes, actual, cases = _parse_report(report)
-        except _ReportBudgetExceeded:
-            resource_budget_exceeded = 1
-            break
-        except (ET.ParseError, OSError):
-            unreadable_reports += 1
-            continue
-        counters: dict[str, int] = {}
-        valid_counters = True
-        for field, attribute in (("total", "tests"), ("failures", "failures"), ("errors", "errors"), ("skipped", "skipped")):
-            try:
-                value = int(root_attributes[attribute])
-                if value < 0:
-                    raise ValueError
-                counters[field] = value
-            except (KeyError, ValueError):
-                valid_counters = False
+            validated_copy = _validated_xml_copy(
+                report,
+                byte_budget=_MAX_TOTAL_REPORT_BYTES - total_snapshot_bytes,
+            )
+            total_snapshot_bytes += validated_copy.size
+            if previous is not None and previous[1:] == (
+                validated_copy.size,
+                validated_copy.digest,
+            ):
+                validated_copy.stream.close()
+                continue
+            (
+                counters,
+                actual,
+                observations,
+                report_failures,
+                testcase_count,
+                node_count,
+                _,
+            ) = _stream_report(
+                report,
+                record_observation=record_observation,
+                testcase_budget=_MAX_TESTCASES - total_testcases,
+                node_budget=_MAX_XML_NODES - total_nodes,
+                byte_budget=_MAX_TOTAL_REPORT_BYTES - total_snapshot_bytes,
+                validated_copy=validated_copy,
+            )
+        except _ReportProcessingError as error:
+            if validated_copy is None:
+                total_snapshot_bytes += error.copied_size
+            total_testcases += error.testcase_count
+            total_nodes += error.node_count
+            cause = error.cause
+            if isinstance(cause, _ReportBudgetExceeded):
+                resource_budget_exceeded = 1
                 break
-        total_testcases += len(cases)
-        if total_testcases > _MAX_TESTCASES:
-            resource_budget_exceeded = 1
-            break
-        if not valid_counters or counters != actual:
+            if isinstance(cause, _ReportTooLarge):
+                oversized_reports += 1
+                continue
+            if isinstance(cause, _InvalidReport):
+                invalid_reports += 1
+                continue
+            if isinstance(
+                cause, (_ForbiddenXml, _ReportChanged, ET.ParseError, OSError)
+            ):
+                unreadable_reports += 1
+                continue
+            raise
+        total_testcases += testcase_count
+        total_nodes += node_count
+        if counters != actual:
             invalid_reports += 1
             continue
         for field in totals:
             totals[field] += counters[field]
-        record_observation = report.parent.resolve() == observed_report_dir
-        for class_name, case_name, skipped, failed in cases:
-            if record_observation:
-                observed_tests.add((class_name, case_name, skipped))
-            if not failed:
-                continue
-            if len(failed_tests) < _MAX_FAILED_TESTS:
-                failed_tests.append(f"{class_name}#{case_name}")
+        observed_tests.update(observations)
+        remaining_failures = _MAX_FAILED_TESTS - len(failed_tests)
+        if remaining_failures > 0:
+            failed_tests.extend(report_failures[:remaining_failures])
     return (
         totals,
         failed_tests,
