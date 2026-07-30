@@ -9,6 +9,9 @@ explicit log directory, and renders a compact summary from Surefire XML reports.
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import hashlib
+import itertools
 import os
 import subprocess
 import sys
@@ -28,32 +31,308 @@ from agent.redact import redact_sensitive_text
 
 
 _MAX_FAILED_TESTS = 12
+_MAX_REPORT_FILES = 2048
+_MAX_REPORT_BYTES = 16 * 1024 * 1024
+_MAX_TOTAL_REPORT_BYTES = 64 * 1024 * 1024
+_MAX_TESTCASES = 200_000
+_MAX_XML_DEPTH = 256
 _PREVIEW_CHARS = 160
 
 
-def _surefire_summary(project_dir: Path) -> tuple[dict[str, int], list[str]]:
+class _ReportTooLarge(ValueError):
+    pass
+
+
+class _ReportBudgetExceeded(ValueError):
+    pass
+
+
+def _module_root(project_dir: Path, module: str) -> Path:
+    project_dir = project_dir.resolve()
+    root = project_dir if not module or module == "." else (project_dir / module).resolve()
+    if not root.is_relative_to(project_dir):
+        raise ValueError(f"Maven module escapes project directory: {module}")
+    return root
+
+
+def _validated_module(project_dir: Path, module: str) -> str:
+    """Return a normalized module directory, never a Maven coordinate selector."""
+    raw = (module or ".").replace("\\", "/")
+    if raw == ".":
+        return raw
+    if any(character in raw for character in (":", ",", "!")):
+        raise ValueError(f"Maven module must be a relative directory: {module}")
+    root = _module_root(project_dir, raw)
+    if not root.is_dir() or not (root / "pom.xml").is_file():
+        raise ValueError(f"Maven module directory must contain pom.xml: {module}")
+    return root.relative_to(project_dir.resolve()).as_posix()
+
+
+def _report_paths(project_dir: Path, *, module: str, kind: str) -> list[Path]:
+    report_dir = "failsafe-reports" if kind == "integration" else "surefire-reports"
+    root = _module_root(project_dir, module)
+    if module and module != ".":
+        reports = root / "target" / report_dir
+        iterator = reports.glob("TEST-*.xml") if reports.exists() else iter(())
+    else:
+        iterator = root.glob(f"**/target/{report_dir}/TEST-*.xml")
+    paths = list(itertools.islice(iterator, _MAX_REPORT_FILES + 1))
+    if len(paths) > _MAX_REPORT_FILES:
+        raise _ReportBudgetExceeded("too many Maven XML reports")
+    return sorted(paths)
+
+
+def _report_fingerprint(path: Path) -> tuple[int, int, str]:
+    stat = path.stat()
+    if stat.st_size > _MAX_REPORT_BYTES:
+        raise _ReportTooLarge(str(path))
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(64 * 1024), b""):
+            total += len(chunk)
+            if total > _MAX_REPORT_BYTES:
+                raise _ReportTooLarge(str(path))
+            hasher.update(chunk)
+    digest = hasher.hexdigest()
+    return stat.st_mtime_ns, stat.st_size, digest
+
+
+def snapshot_test_reports(
+    project_dir: Path, *, module: str = ".", kind: str = "unit"
+) -> dict[str, tuple[int, int, str]]:
+    """Capture report identity before Maven runs so stale XML can be excluded."""
+    snapshot: dict[str, tuple[int, int, str]] = {}
+    try:
+        reports = _report_paths(project_dir, module=module, kind=kind)
+    except _ReportBudgetExceeded:
+        return snapshot
+    total_bytes = 0
+    for report in reports:
+        try:
+            total_bytes += report.stat().st_size
+            if total_bytes > _MAX_TOTAL_REPORT_BYTES:
+                break
+            snapshot[str(report.resolve())] = _report_fingerprint(report)
+        except (OSError, _ReportTooLarge):
+            continue
+    return snapshot
+
+
+def _parse_report(
+    report: Path,
+) -> tuple[dict[str, str], dict[str, int], list[tuple[str, str, bool, bool]]]:
+    """Stream one report after rejecting declarations that can expand entities."""
+    declaration_tail = b""
+    with report.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(64 * 1024), b""):
+            declaration = (declaration_tail + chunk).upper()
+            if b"<!DOCTYPE" in declaration or b"<!ENTITY" in declaration:
+                raise ET.ParseError("DOCTYPE and ENTITY declarations are not allowed")
+            declaration_tail = declaration[-16:]
+
+    root_attributes: dict[str, str] | None = None
+    actual = {"total": 0, "failures": 0, "errors": 0, "skipped": 0}
+    cases: list[tuple[str, str, bool, bool]] = []
+    depth = 0
+    for event, element in ET.iterparse(report, events=("start", "end")):
+        if event == "start":
+            depth += 1
+            if depth > _MAX_XML_DEPTH:
+                raise _ReportBudgetExceeded("Maven XML nesting exceeds depth limit")
+            if root_attributes is None:
+                root_attributes = dict(element.attrib)
+            continue
+
+        if element.tag.rsplit("}", 1)[-1] == "testcase":
+            children = {child.tag.rsplit("}", 1)[-1] for child in element}
+            failed = "failure" in children or "error" in children
+            skipped = "skipped" in children
+            actual["total"] += 1
+            actual["failures"] += "failure" in children
+            actual["errors"] += "error" in children
+            actual["skipped"] += skipped
+            cases.append(
+                (
+                    element.attrib.get(
+                        "classname",
+                        root_attributes.get("name", "unknown")
+                        if root_attributes
+                        else "unknown",
+                    ),
+                    element.attrib.get("name", "unknown"),
+                    skipped,
+                    failed,
+                )
+            )
+            if actual["total"] > _MAX_TESTCASES:
+                raise _ReportBudgetExceeded("Maven XML testcase count exceeds limit")
+            element.clear()
+        depth -= 1
+
+    if root_attributes is None:
+        raise ET.ParseError("Maven XML report has no root element")
+    return root_attributes, actual, cases
+
+
+def _test_summary(
+    project_dir: Path,
+    *,
+    module: str = ".",
+    kind: str = "unit",
+    report_snapshot: dict[str, tuple[int, int, str]] | None = None,
+    observed_module: str | None = None,
+) -> tuple[dict[str, int], list[str], set[tuple[str, str, bool]], int, int, int, int]:
     totals = {"total": 0, "failures": 0, "errors": 0, "skipped": 0}
     failed_tests: list[str] = []
-    reports_dir = project_dir / "target" / "surefire-reports"
-    for report in sorted(reports_dir.glob("TEST-*.xml")) if reports_dir.exists() else ():
+    observed_tests: set[tuple[str, str, bool]] = set()
+    unreadable_reports = 0
+    invalid_reports = 0
+    oversized_reports = 0
+    resource_budget_exceeded = 0
+    try:
+        reports = _report_paths(project_dir, module=module, kind=kind)
+    except _ReportBudgetExceeded:
+        reports = []
+        resource_budget_exceeded = 1
+    observed_root = _module_root(project_dir, observed_module or module)
+    report_dir_name = "failsafe-reports" if kind == "integration" else "surefire-reports"
+    observed_report_dir = (observed_root / "target" / report_dir_name).resolve()
+    total_bytes = 0
+    total_testcases = 0
+    for report in reports:
         try:
-            root = ET.parse(report).getroot()
-        except ET.ParseError:
+            total_bytes += report.stat().st_size
+            if total_bytes > _MAX_TOTAL_REPORT_BYTES:
+                resource_budget_exceeded = 1
+                break
+            fingerprint = _report_fingerprint(report)
+        except _ReportTooLarge:
+            oversized_reports += 1
             continue
+        except OSError:
+            unreadable_reports += 1
+            continue
+        if report_snapshot is not None:
+            previous = report_snapshot.get(str(report.resolve()))
+            if previous is not None and previous[1:] == fingerprint[1:]:
+                continue
+        try:
+            root_attributes, actual, cases = _parse_report(report)
+        except _ReportBudgetExceeded:
+            resource_budget_exceeded = 1
+            break
+        except (ET.ParseError, OSError):
+            unreadable_reports += 1
+            continue
+        counters: dict[str, int] = {}
+        valid_counters = True
         for field, attribute in (("total", "tests"), ("failures", "failures"), ("errors", "errors"), ("skipped", "skipped")):
             try:
-                totals[field] += int(root.attrib.get(attribute, "0"))
-            except ValueError:
+                value = int(root_attributes[attribute])
+                if value < 0:
+                    raise ValueError
+                counters[field] = value
+            except (KeyError, ValueError):
+                valid_counters = False
+                break
+        total_testcases += len(cases)
+        if total_testcases > _MAX_TESTCASES:
+            resource_budget_exceeded = 1
+            break
+        if not valid_counters or counters != actual:
+            invalid_reports += 1
+            continue
+        for field in totals:
+            totals[field] += counters[field]
+        record_observation = report.parent.resolve() == observed_report_dir
+        for class_name, case_name, skipped, failed in cases:
+            if record_observation:
+                observed_tests.add((class_name, case_name, skipped))
+            if not failed:
                 continue
-        for case in root.findall(".//testcase"):
-            if case.find("failure") is None and case.find("error") is None:
-                continue
-            class_name = case.attrib.get("classname", root.attrib.get("name", "unknown"))
-            case_name = case.attrib.get("name", "unknown")
-            failed_tests.append(f"{class_name}#{case_name}")
-            if len(failed_tests) >= _MAX_FAILED_TESTS:
-                return totals, failed_tests
-    return totals, failed_tests
+            if len(failed_tests) < _MAX_FAILED_TESTS:
+                failed_tests.append(f"{class_name}#{case_name}")
+    return (
+        totals,
+        failed_tests,
+        observed_tests,
+        unreadable_reports,
+        invalid_reports,
+        oversized_reports,
+        resource_budget_exceeded,
+    )
+
+
+def _class_matches(class_name: str, pattern: str) -> bool:
+    if "." in pattern:
+        return fnmatch.fnmatchcase(class_name, pattern)
+    return fnmatch.fnmatchcase(class_name.rsplit(".", 1)[-1], pattern)
+
+
+def _selector_item_was_observed(
+    class_pattern: str,
+    method_patterns: list[str],
+    observed_tests: set[tuple[str, str, bool]],
+    *,
+    include_skipped: bool,
+) -> bool:
+    matching_methods: set[str] = set()
+    class_observed = False
+    for class_name, method_name, skipped in observed_tests:
+        if skipped and not include_skipped:
+            continue
+        if not _class_matches(class_name, class_pattern):
+            continue
+        class_observed = True
+        matching_methods.update(
+            {
+                method_name,
+                method_name.split("(", 1)[0],
+                method_name.split("[", 1)[0],
+            }
+        )
+    if not method_patterns:
+        return class_observed
+    return all(
+        any(fnmatch.fnmatchcase(method_name, pattern) for method_name in matching_methods)
+        for pattern in method_patterns
+    )
+
+
+def _selector_was_observed(
+    selector: str,
+    observed_tests: set[tuple[str, str, bool]],
+) -> bool:
+    required: list[tuple[bool, str, list[str]]] = []
+    for item in selector.split(","):
+        pattern = item.strip()
+        if not pattern:
+            continue
+        excluded = pattern.startswith("!")
+        pattern = pattern[1:] if excluded else pattern
+        class_pattern, separator, method_expression = pattern.partition("#")
+        class_pattern = class_pattern.removesuffix(".java").replace("/", ".")
+        methods = method_expression.split("+") if separator else []
+        required.append((excluded, class_pattern, [method for method in methods if method]))
+    if not required:
+        return bool(observed_tests)
+
+    has_positive = False
+    for excluded, class_pattern, method_patterns in required:
+        observed = _selector_item_was_observed(
+            class_pattern,
+            method_patterns,
+            observed_tests,
+            include_skipped=excluded,
+        )
+        if excluded and observed:
+            return False
+        if not excluded:
+            has_positive = True
+            if not observed:
+                return False
+    return has_positive or bool(observed_tests)
 
 
 def _preview(content: str, *, max_chars: int = _PREVIEW_CHARS) -> str:
@@ -72,6 +351,10 @@ def build_verification_result(
     exit_code: int,
     elapsed_ms: int,
     log_dir: Path,
+    report_snapshot: dict[str, tuple[int, int, str]] | None = None,
+    module: str = ".",
+    kind: str = "unit",
+    expected_selector: str | None = None,
 ) -> dict[str, Any]:
     """Persist redacted output once and return a compact, structured result."""
     project_dir = Path(project_dir).resolve()
@@ -88,15 +371,69 @@ def build_verification_result(
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"hermes-maven-{int(time.time() * 1000)}.log"
     log_path.write_text(redacted_output, encoding="utf-8", newline="\n")
-    tests, failed_tests = _surefire_summary(project_dir)
-    focused = any(str(argument).startswith("-Dtest=") for argument in command)
+    (
+        tests,
+        failed_tests,
+        observed_tests,
+        unreadable_reports,
+        invalid_reports,
+        oversized_reports,
+        resource_budget_exceeded,
+    ) = _test_summary(
+        project_dir,
+        module=".",
+        kind=kind,
+        report_snapshot=report_snapshot,
+        observed_module=module,
+    )
+    focused = any(
+        str(argument).startswith(("-Dtest=", "-Dit.test="))
+        for argument in command
+    )
+    verification_error = None
+    status = "PASS" if exit_code == 0 else "FAIL"
+    report_name = "Failsafe" if kind == "integration" else "Surefire"
+    if resource_budget_exceeded:
+        status = "FAIL"
+        freshness = "fresh " if report_snapshot is not None else ""
+        verification_error = f"{freshness}{report_name} reports exceed resource budget"
+    elif oversized_reports:
+        status = "FAIL"
+        freshness = "fresh " if report_snapshot is not None else ""
+        verification_error = f"{freshness}{report_name} reports exceed size limit"
+    elif unreadable_reports:
+        status = "FAIL"
+        freshness = "fresh " if report_snapshot is not None else ""
+        verification_error = f"{freshness}{report_name} reports contain unreadable XML"
+    elif invalid_reports:
+        status = "FAIL"
+        freshness = "fresh " if report_snapshot is not None else ""
+        verification_error = f"{freshness}{report_name} reports contain invalid counters"
+    elif tests["failures"] or tests["errors"]:
+        status = "FAIL"
+        freshness = "fresh " if report_snapshot is not None else ""
+        verification_error = f"{freshness}{report_name} reports contain test failures"
+    elif exit_code == 0 and expected_selector and not _selector_was_observed(
+        expected_selector, observed_tests
+    ):
+        status = "FAIL"
+        verification_error = (
+            f"selected tests were not observed in fresh {report_name} reports"
+        )
+    elif exit_code == 0 and tests["total"] <= tests["skipped"]:
+        status = "FAIL"
+        freshness = "fresh " if report_snapshot is not None else ""
+        verification_error = f"no executed tests were observed in {freshness}{report_name} reports"
     return {
-        "status": "PASS" if exit_code == 0 else "FAIL",
+        "status": status,
         "scope": "focused" if focused else "full",
+        "module": module,
+        "kind": kind,
         "command": list(command),
         "elapsed_ms": elapsed_ms,
         "tests": tests,
         "failed_tests": failed_tests,
+        "verification_error": verification_error,
         "full_log": {
             "path": str(log_path),
             "redacted": True,
@@ -113,11 +450,15 @@ def render_envelope(result: dict[str, Any], *, max_chars: int = 4096) -> str:
     lines = [
         f"VERIFY: {result['status']}",
         f"Scope: {result['scope']}",
+        f"Module: {result.get('module', '.')}",
+        f"Kind: {result.get('kind', 'unit')}",
         f"Elapsed: {result['elapsed_ms']} ms",
         "Tests: total={total}; failures={failures}; errors={errors}; skipped={skipped}".format(**tests),
     ]
     if result["failed_tests"]:
         lines.append("Failed tests: " + ", ".join(result["failed_tests"]))
+    if result.get("verification_error"):
+        lines.append(f"Verification error: {result['verification_error']}")
     lines.extend(
         [
             f"Full redacted log: {full_log['path']}",
@@ -134,22 +475,62 @@ def render_envelope(result: dict[str, Any], *, max_chars: int = 4096) -> str:
     return prefix
 
 
-def _default_command(project_dir: Path, test_selector: str | None) -> list[str]:
+def _default_command(
+    project_dir: Path,
+    test_selector: str | None,
+    *,
+    module: str = ".",
+    kind: str = "unit",
+) -> list[str]:
+    if kind not in {"unit", "integration"}:
+        raise ValueError(f"unsupported Maven test kind: {kind}")
     wrapper = project_dir / ("mvnw.cmd" if os.name == "nt" else "mvnw")
     command = [str(wrapper)]
+    reactor_scoped = bool(module and module != ".")
+    if reactor_scoped:
+        command.extend(["-pl", module, "-am"])
     if test_selector:
-        command.append(f"-Dtest={test_selector}")
-    command.append("test")
+        property_name = "it.test" if kind == "integration" else "test"
+        command.append(f"-D{property_name}={test_selector}")
+        if reactor_scoped:
+            if kind == "integration":
+                command.extend(
+                    [
+                        "-Dfailsafe.failIfNoSpecifiedTests=false",
+                        "-Dit.failIfNoSpecifiedTests=false",
+                    ]
+                )
+            else:
+                command.append("-Dsurefire.failIfNoSpecifiedTests=false")
+    command.append("verify" if kind == "integration" else "test")
     return command
 
 
-def run_verification(project_dir: Path, *, test_selector: str | None, log_dir: Path) -> dict[str, Any]:
+def run_verification(
+    project_dir: Path,
+    *,
+    test_selector: str | None,
+    module: str = ".",
+    kind: str = "unit",
+    log_dir: Path,
+) -> dict[str, Any]:
     project_dir = Path(project_dir).resolve()
-    command = _default_command(project_dir, test_selector)
     if not project_dir.is_dir():
         raise ValueError(f"project directory does not exist: {project_dir}")
+    module = _validated_module(project_dir, module)
+    command = _default_command(
+        project_dir,
+        test_selector,
+        module=module,
+        kind=kind,
+    )
     if not Path(command[0]).is_file():
         raise ValueError(f"Maven wrapper does not exist: {command[0]}")
+    report_snapshot = snapshot_test_reports(
+        project_dir,
+        module=".",
+        kind=kind,
+    )
     started = time.monotonic()
     completed = subprocess.run(
         command,
@@ -169,13 +550,32 @@ def run_verification(project_dir: Path, *, test_selector: str | None, log_dir: P
         exit_code=completed.returncode,
         elapsed_ms=elapsed_ms,
         log_dir=log_dir,
+        report_snapshot=report_snapshot,
+        module=module,
+        kind=kind,
+        expected_selector=test_selector,
     )
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, required=True)
-    parser.add_argument("--test", dest="test_selector", help="Comma-separated Surefire -Dtest selector")
+    parser.add_argument(
+        "--test",
+        dest="test_selector",
+        help="Comma-separated Surefire/Failsafe selector",
+    )
+    parser.add_argument(
+        "--module",
+        default=".",
+        help="Maven reactor module path for -pl (default: reactor root)",
+    )
+    parser.add_argument(
+        "--kind",
+        choices=("unit", "integration"),
+        default="unit",
+        help="Use Surefire/test or Failsafe/verify (default: unit)",
+    )
     parser.add_argument(
         "--log-dir",
         type=Path,
@@ -189,7 +589,13 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        result = run_verification(args.project, test_selector=args.test_selector, log_dir=args.log_dir)
+        result = run_verification(
+            args.project,
+            test_selector=args.test_selector,
+            module=args.module,
+            kind=args.kind,
+            log_dir=args.log_dir,
+        )
         print(render_envelope(result, max_chars=args.max_chars))
     except (OSError, ValueError) as exc:
         print(f"bounded_maven_verify: {exc}", file=sys.stderr)
