@@ -1,0 +1,10 @@
+{
+  "backup": "backup/SKILL.md",
+  "candidate_sha256": "8e09fe2bf1502078f80840b2fb2a76b42caed0ee4a0f4af820bee82a72caba09",
+  "created_at": "20260731T003855Z",
+  "gate": "gate.json",
+  "report": "REPORT.md",
+  "schema_version": 1,
+  "skill": "bounded-maven-verification",
+  "status": "adopted"
+}

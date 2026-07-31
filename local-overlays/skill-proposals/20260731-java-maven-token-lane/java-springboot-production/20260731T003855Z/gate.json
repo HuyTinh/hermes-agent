@@ -1,0 +1,16 @@
+{
+  "accepted": true,
+  "baseline_artifact_sha256": "2b666b0f7293f5259b26c58a2eaf8617fea62f177b48d7f6b3176789c5c2a935",
+  "baseline_hard_score": 3,
+  "candidate_artifact_sha256": "ffb559e1d886a3261280c3ae216563f3f32a92238424708220613cc05271ed43",
+  "candidate_hard_score": 5,
+  "fixture_ids": [
+    "bounded-verifier-preserved",
+    "direct-selector-preserved",
+    "frontmatter-valid",
+    "scoped-diff-check-preserved"
+  ],
+  "reasons": [],
+  "schema_version": 1,
+  "skill": "java-springboot-production"
+}

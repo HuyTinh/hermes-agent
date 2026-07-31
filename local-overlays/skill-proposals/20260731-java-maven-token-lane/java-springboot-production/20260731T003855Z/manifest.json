@@ -1,0 +1,10 @@
+{
+  "backup": "backup/SKILL.md",
+  "candidate_sha256": "ffb559e1d886a3261280c3ae216563f3f32a92238424708220613cc05271ed43",
+  "created_at": "20260731T003855Z",
+  "gate": "gate.json",
+  "report": "REPORT.md",
+  "schema_version": 1,
+  "skill": "java-springboot-production",
+  "status": "adopted"
+}

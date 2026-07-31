@@ -1,0 +1,3 @@
+# Versioned local-skill proposals and backups are text artifacts.
+# Keep their repository representation stable across Windows/MSYS checkouts.
+* text eol=lf

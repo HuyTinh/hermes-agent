@@ -1,0 +1,16 @@
+{
+  "accepted": true,
+  "baseline_artifact_sha256": "7ab0291c8847c1acc84786b757775ad5b6e129adee07ef954978522d9cd78497",
+  "baseline_hard_score": 4,
+  "candidate_artifact_sha256": "8e09fe2bf1502078f80840b2fb2a76b42caed0ee4a0f4af820bee82a72caba09",
+  "candidate_hard_score": 6,
+  "fixture_ids": [
+    "bounded-verifier-preserved",
+    "direct-selector-preserved",
+    "frontmatter-valid",
+    "scoped-diff-check-preserved"
+  ],
+  "reasons": [],
+  "schema_version": 1,
+  "skill": "bounded-maven-verification"
+}
