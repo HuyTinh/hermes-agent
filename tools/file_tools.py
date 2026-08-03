@@ -877,9 +877,7 @@ _READ_TIMESTAMPS_CAP = 1000   # dict; external-edit detection for write/patch
 _NOT_FOUND_CAP = 500          # dict; per-task negative-result cache for missing paths
 _NOT_FOUND_TTL_SECONDS = 60.0 # short TTL — a path that didn't exist may be created soon
 _READ_DEDUP_STATUS_MESSAGE = (
-    "File unchanged since last read. The content from "
-    "the earlier read_file result in this conversation is "
-    "still current — refer to that instead of re-reading."
+    "File unchanged since last read; use the earlier read_file result."
 )
 
 
@@ -1327,7 +1325,7 @@ def _read_file_symbol(
 def read_file_tool(
     path: str,
     offset: int = 1,
-    limit: int = 500,
+    limit: int = 300,
     task_id: str = "default",
     symbol: str | None = None,
 ) -> str:
@@ -1374,8 +1372,8 @@ def read_file_tool(
                 }
                 if result_dict["truncated"]:
                     result_dict["hint"] = (
-                        f"Use offset={end_line + 1} to continue reading "
-                        f"(showing {offset}-{min(end_line, total_lines)} of {total_lines} lines)"
+                        f"Use offset={end_line + 1} to continue "
+                        f"(lines {offset}-{min(end_line, total_lines)} of {total_lines})."
                     )
                 content_len = len(result_dict["content"])
                 max_chars = _get_max_read_chars()
@@ -1393,20 +1391,16 @@ def read_file_tool(
                     result_dict["truncated_by"] = "bytes"
                     result_dict["next_offset"] = next_offset
                     result_dict["hint"] = (
-                        f"Output truncated at the {max_chars:,}-char read budget "
-                        f"after {lines_kept} line(s) (showing lines {offset}-"
-                        f"{shown_end} of {total_lines}). Use offset={next_offset} "
-                        "to continue."
+                        f"Output truncated at the {max_chars:,}-char budget; "
+                        f"use offset={next_offset} (lines {offset}-{shown_end} of {total_lines})."
                     )
                     if len(trimmed.split("\n", 1)[0]) >= max_chars:
                         result_dict["hint"] += (
-                            " Note: the first line alone exceeded the budget and "
-                            "was clamped mid-line; its remainder is not "
-                            "retrievable via offset."
+                            " First line exceeded budget; remainder not retrievable by offset."
                         )
                 if result_dict["content"]:
                     result_dict["content"] = redact_sensitive_text(result_dict["content"], file_read=True)
-                return json.dumps(result_dict, ensure_ascii=False)
+                return json.dumps(result_dict, ensure_ascii=False, separators=(",", ":"))
 
         # ── Binary file guard ─────────────────────────────────────────
         # Block binary files by extension (no I/O).
@@ -1631,13 +1625,9 @@ def read_file_tool(
                 already_read=count,
             )
         elif count >= 3:
-            result_dict["_warning"] = (
-                f"You have read this exact file region {count} times consecutively. "
-                "The content has not changed since your last read. Use the information you already have. "
-                "If you are stuck in a loop, stop reading and proceed with writing or responding."
-            )
+            result_dict["_warning"] = f"Repeated read {count}×; content unchanged."
 
-        return json.dumps(result_dict, ensure_ascii=False)
+        return json.dumps(result_dict, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         return tool_error(str(e))
 
@@ -1868,7 +1858,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             if not result_dict.get("error"):
                 _mark_verification_stale(task_id, [path], session_id=session_id)
             _update_read_timestamp(path, task_id)
-            return json.dumps(result_dict, ensure_ascii=False)
+            return json.dumps(result_dict, ensure_ascii=False, separators=(",", ":"))
 
         # Serialize the read→modify→write region per-path so concurrent
         # subagents can't interleave on the same file.  Different paths
@@ -1899,7 +1889,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             _update_read_timestamp(path, task_id)
             if not result_dict.get("error"):
                 file_state.note_write(task_id, _resolved)
-        return json.dumps(result_dict, ensure_ascii=False)
+        return json.dumps(result_dict, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         if _is_expected_write_exception(e):
             logger.debug("write_file expected denial: %s: %s", type(e).__name__, e)
@@ -2105,7 +2095,7 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text."
                 )
-        return json.dumps(result_dict, ensure_ascii=False)
+        return json.dumps(result_dict, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         return tool_error(str(e))
 
@@ -2187,8 +2177,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
 
         if omitted:
             result_dict["_omitted"] = (
-                f"{omitted} result(s) omitted because they target credential, "
-                "token, cache, or secret-bearing environment files."
+                f"{omitted} result(s) omitted: credential/token/cache/secret files."
             )
 
         # Populate negative cache when search root was missing. No early
@@ -2200,17 +2189,14 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             _record_not_found("search", resolved_search_path, task_id, _search_nf_json)
 
         if count >= 3:
-            result_dict["_warning"] = (
-                f"You have run this exact search {count} times consecutively. "
-                "The results have not changed. Use the information you already have."
-            )
+            result_dict["_warning"] = f"Repeated search {count}×; results unchanged."
 
-        result_json = json.dumps(result_dict, ensure_ascii=False)
+        result_json = json.dumps(result_dict, ensure_ascii=False, separators=(",", ":"))
         # Hint when results were truncated — explicit next offset is clearer
         # than relying on the model to infer it from total_count vs match count.
         if result_dict.get("truncated"):
             next_offset = offset + limit
-            result_json += f"\n\n[Hint: Results truncated. Use offset={next_offset} to see more, or narrow with a more specific pattern or file_glob.]"
+            result_json += f"\n\n[Hint: Results truncated. Use offset={next_offset} or narrow the pattern.]"
         return result_json
     except Exception as e:
         return tool_error(str(e))
@@ -2231,7 +2217,7 @@ def _check_file_reqs():
 
 READ_FILE_SCHEMA = {
     "name": "read_file",
-    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Jupyter notebooks (.ipynb), Word documents (.docx), and Excel workbooks (.xlsx) are auto-extracted to readable text. NOTE: Cannot read images or other binary files — use vision_analyze for images.",
+    "description": "Read text files with line numbers and pagination. Prefer this over cat/head/tail. Output is 'LINE_NUM|CONTENT'. Oversized reads return next_offset. .ipynb/.docx/.xlsx are auto-extracted. Binary images are unsupported; use vision_analyze.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -2315,7 +2301,7 @@ PATCH_SCHEMA = {
 
 SEARCH_FILES_SCHEMA = {
     "name": "search_files",
-    "description": "Search file contents, find files by name, or search code structure. Use this instead of grep/rg/find/ls in terminal.\n\nContent search (target='content'): ripgrep regex search. File search (target='files'): glob name search. Structural search (target='ast'): ast-grep syntax-tree pattern; use it first for code-shape queries before editing/refactoring, and use content mode for literal text, filenames, or logs. Structural search requires language and does not provide type/symbol/dataflow resolution.",
+    "description": "Search file contents, filenames, or ASTs. Prefer this over grep/rg/find/ls. Content search uses ripgrep regex; file search uses glob matching; AST search uses ast-grep and needs a language.",
     "parameters": {
         "type": "object",
         "properties": {

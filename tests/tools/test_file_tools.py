@@ -10,6 +10,8 @@ from unittest.mock import MagicMock, patch
 
 from tools.file_tools import (
     PATCH_SCHEMA,
+    READ_FILE_SCHEMA,
+    SEARCH_FILES_SCHEMA,
 )
 
 
@@ -27,7 +29,20 @@ class TestReadFileHandler:
         result = json.loads(read_file_tool("/tmp/test.txt"))
         assert result["content"] == "line1\nline2"
         assert result["total_lines"] == 2
-        mock_ops.read_file.assert_called_once_with("/tmp/test.txt", 1, 2000)
+        mock_ops.read_file.assert_called_once_with("/tmp/test.txt", 1, 300)
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_returns_compact_json(self, mock_get):
+        mock_ops = MagicMock()
+        result_obj = MagicMock()
+        result_obj.content = "line1\nline2"
+        result_obj.to_dict.return_value = {"content": "line1\nline2", "total_lines": 2}
+        mock_ops.read_file.return_value = result_obj
+        mock_get.return_value = mock_ops
+
+        from tools.file_tools import read_file_tool
+        raw = read_file_tool("/tmp/test.txt")
+        assert raw == '{"content":"line1\\nline2","total_lines":2}'
 
 
     @patch("tools.file_tools._get_file_ops")
@@ -389,6 +404,24 @@ class TestWindowsMsysPathResolution:
         assert str(resolved) == "/home/don/.env"
 
 
+class TestFileSchemaDescriptions:
+    def test_read_file_schema_description_is_concise_and_informative(self):
+        desc = READ_FILE_SCHEMA["description"]
+        assert len(desc) <= 260
+        assert "LINE_NUM|CONTENT" in desc
+        assert "next_offset" in desc
+        assert ".ipynb/.docx/.xlsx" in desc
+        assert "vision_analyze" in desc
+
+    def test_search_files_schema_description_is_concise_and_informative(self):
+        desc = SEARCH_FILES_SCHEMA["description"]
+        assert len(desc) <= 220
+        assert "ripgrep regex" in desc
+        assert "glob matching" in desc
+        assert "ast-grep" in desc
+        assert "needs a language" in desc
+
+
 # ---------------------------------------------------------------------------
 # Tool result hint tests (#722)
 # ---------------------------------------------------------------------------
@@ -468,6 +501,18 @@ class TestSearchHints:
         raw = search_tool(pattern="foo", offset=50, limit=50)
         assert "[Hint:" in raw
         assert "offset=100" in raw
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_search_results_are_compact_json(self, mock_get):
+        mock_ops = MagicMock()
+        result_obj = MagicMock()
+        result_obj.to_dict.return_value = {"total_count": 2, "matches": [], "truncated": False}
+        mock_ops.search.return_value = result_obj
+        mock_get.return_value = mock_ops
+
+        from tools.file_tools import search_tool
+        raw = search_tool(pattern="foo", offset=0, limit=50)
+        assert raw == '{"total_count":2,"matches":[],"truncated":false}'
 
 
 # ---------------------------------------------------------------------------
