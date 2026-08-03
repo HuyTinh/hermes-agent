@@ -33,7 +33,7 @@ DEFAULT_CONFIG = {
         # Derived provider-only view for terminal results. ``lite`` preserves
         # canonical transcript/storage content and reduces only scanner-approved
         # duplicate unprotected lines and ANSI noise before model requests.
-        "tool_result_reduction": "off",
+        "tool_result_reduction": "lite",
         # Optional two-tier skills-index compaction. Default remains the full
         # index; malformed/partial opt-in policy must fall back to it.
         "skill_index_compaction": {

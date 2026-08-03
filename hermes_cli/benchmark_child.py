@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from typing import TextIO
@@ -48,6 +49,12 @@ def _failure_receipt(failure_type: str, *, missing_module: str | None = None) ->
 
 def _safe_result(result: dict[str, object]) -> dict[str, object]:
     return {field: result[field] for field in _ALLOWED_RESULT_FIELDS if field in result}
+
+
+def _canonical_skill_name(text: object) -> str:
+    if not isinstance(text, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "", text.casefold())
 
 
 def main(*, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
@@ -127,7 +134,10 @@ def main(*, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
         if catalogue_identity is not None:
             receipt["catalogue_identity"] = catalogue_identity
         if benchmark_kind == "skill_index":
-            receipt["quality_passed"] = expected_skill in _response
+            receipt["quality_passed"] = (
+                _canonical_skill_name(expected_skill)
+                == _canonical_skill_name(_response)
+            )
         code = 0
     except Exception as exc:
         receipt = _failure_receipt(

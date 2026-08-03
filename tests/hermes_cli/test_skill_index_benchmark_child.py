@@ -112,7 +112,7 @@ def test_skill_index_descriptor_attests_deterministic_name_oracle_inside_child(m
     monkeypatch.setattr(
         benchmark_child,
         "run_internal_benchmark_child",
-        lambda *_args, **_kwargs: ("architecture-diagram", {
+        lambda *_args, **_kwargs: ("Architecture Diagram", {
             "model": "m", "provider": "p", "completed": True, "failed": False,
             "benchmark_catalogue_identity": "catalogue-id",
             "benchmark_isolation_attested": True,

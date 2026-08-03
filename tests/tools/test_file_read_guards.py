@@ -326,7 +326,8 @@ class TestFileDedup(unittest.TestCase):
         r2 = json.loads(read_file_tool(self._tmpfile, task_id="dup"))
         self.assertTrue(r2.get("dedup"), "Second read should return dedup stub")
         self.assertEqual(r2.get("status"), "unchanged")
-        self.assertIn("unchanged", r2.get("message", ""))
+        self.assertEqual(r2.get("message"), _READ_DEDUP_STATUS_MESSAGE)
+        self.assertLess(len(r2.get("message", "")), 80)
         self.assertFalse(r2.get("content_returned"))
         self.assertNotIn("content", r2)
 

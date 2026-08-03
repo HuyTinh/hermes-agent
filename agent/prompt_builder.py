@@ -152,14 +152,7 @@ DEFAULT_AGENT_IDENTITY = (
 )
 
 HERMES_AGENT_HELP_GUIDANCE = (
-    "You run on Hermes Agent (by Nous Research). When the user needs help with "
-    "Hermes itself — configuring, setting up, using, extending, or troubleshooting "
-    "it — or when you need to understand your own features, tools, or capabilities, "
-    "the documentation at https://hermes-agent.nousresearch.com/docs is your "
-    "authoritative reference and always holds the latest, most up-to-date "
-    "information. Load the `hermes-agent` skill with skill_view(name='hermes-agent') "
-    "for additional guidance and proven workflows, but treat the docs as the source "
-    "of truth when the two differ."
+    "When the user needs Hermes-specific help, use https://hermes-agent.nousresearch.com/docs as the source of truth and load skill_view(name='hermes-agent') for extra guidance."
 )
 
 MEMORY_GUIDANCE = (
@@ -189,6 +182,10 @@ SESSION_SEARCH_GUIDANCE = (
     "When the user references something from a past conversation or you suspect "
     "relevant cross-session context exists, use session_search to recall it before "
     "asking them to repeat themselves."
+)
+
+LOOKUP_TOOLS_CONTEXT_GUIDANCE = (
+    "When lookup tools are loaded, search/list first. Use exact symbols/paths, start with the smallest useful line window, widen only when needed, and keep web_extract char_limit bounded."
 )
 
 SKILLS_GUIDANCE = (
@@ -343,17 +340,11 @@ TOOL_USE_ENFORCEMENT_MODELS = ("gpt", "codex", "gemini", "gemma", "grok", "glm",
 # then amortised across all sessions via prefix caching.  Keep it tight.
 TASK_COMPLETION_GUIDANCE = (
     "# Finishing the job\n"
-    "When the user asks you to build, run, or verify something, the deliverable is "
-    "a working artifact backed by real tool output — not a description of one. "
-    "Do not stop after writing a stub, a plan, or a single command. Keep working "
-    "until you have actually exercised the code or produced the requested result, "
-    "then report what real execution returned.\n"
-    "If a tool, install, or network call fails and blocks the real path, say so "
-    "directly and try an alternative (different package manager, different "
-    "approach, ask the user). NEVER substitute plausible-looking fabricated "
-    "output (made-up data, invented file contents, synthesised API responses) "
-    "for results you couldn't actually produce. Reporting a blocker honestly "
-    "is always better than inventing a result."
+    "When the user asks you to build, run, or verify something, return a working "
+    "artifact backed by real tool output. Do not stop at a stub, plan, or single "
+    "command; finish the task and report what actually ran. If a tool, install, or "
+    "network call blocks the real path, say so and try an alternative. Never "
+    "fabricate outputs, files, or numbers."
 )
 
 # Universal parallel-tool-call guidance — applied to ALL models.

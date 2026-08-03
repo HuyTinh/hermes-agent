@@ -27,6 +27,20 @@ repeated provider-reported token reduction, no material completion/latency
 regression, and a verified full-tools rollback path. A tie, incomplete receipt,
 or dry run is never promotion evidence.
 
+## Benchmark entrypoints
+
+Use the report-only benchmark harnesses to establish a baseline before any
+provider-backed pilot:
+
+```bash
+rtk python -m hermes_cli.main benchmark token-efficiency --dry-run
+rtk python -m hermes_cli.main benchmark skill-index-compaction --dry-run
+```
+
+Both commands validate the report shape without contacting a provider, so they
+are safe to use as the initial baseline and help/discoverability check. The
+dry-run outputs are not cost or quality evidence.
+
 Verification:
 
 ```bash

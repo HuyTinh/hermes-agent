@@ -9,8 +9,8 @@ def _terminal_message(content: str) -> dict[str, object]:
     return {"role": "tool", "tool_name": "terminal", "content": content}
 
 
-def test_tool_result_reduction_defaults_to_off():
-    assert DEFAULT_CONFIG["agent"]["tool_result_reduction"] == "off"
+def test_tool_result_reduction_defaults_to_lite():
+    assert DEFAULT_CONFIG["agent"]["tool_result_reduction"] == "lite"
 
 
 def test_explicit_off_keeps_canonical_tool_message_raw():

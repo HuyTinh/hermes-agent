@@ -276,6 +276,22 @@ class TestCodingContextBlock:
         assert "coding agent" not in _stable_prompt(agent)
 
 
+class TestLookupToolContextBlock:
+    def test_injected_for_read_file_tools(self):
+        from agent.prompt_builder import LOOKUP_TOOLS_CONTEXT_GUIDANCE
+
+        agent = _make_agent(valid_tool_names=["read_file"])
+        stable = _stable_prompt(agent)
+        assert LOOKUP_TOOLS_CONTEXT_GUIDANCE in stable
+
+    def test_absent_without_lookup_tools(self):
+        from agent.prompt_builder import LOOKUP_TOOLS_CONTEXT_GUIDANCE
+
+        agent = _make_agent(valid_tool_names=["terminal"])
+        stable = _stable_prompt(agent)
+        assert LOOKUP_TOOLS_CONTEXT_GUIDANCE not in stable
+
+
 def test_build_system_prompt_records_stable_prefix():
     agent = _make_agent()
     with (
@@ -313,6 +329,7 @@ def test_coding_prompt_preserves_legacy_workspace_order(monkeypatch):
     expected = "\n\n".join((
         "IDENTITY",
         "HELP",
+        "When lookup tools are loaded, search/list first. Use exact symbols/paths, start with the smallest useful line window, widen only when needed, and keep web_extract char_limit bounded.",
         "STEER",
         "CODING_STABLE",
         "WORKSPACE",
@@ -342,7 +359,7 @@ def test_coding_prompt_preserves_legacy_workspace_order(monkeypatch):
         prompt = build_system_prompt(agent, system_message="SYSTEM_MESSAGE")
 
     assert prompt == expected
-    assert agent._cached_system_prompt_static == "\n\n".join(expected.split("\n\n")[:4])
+    assert agent._cached_system_prompt_static == "\n\n".join(expected.split("\n\n")[:5])
 
 
 class TestTelegramRichMessagesHint:

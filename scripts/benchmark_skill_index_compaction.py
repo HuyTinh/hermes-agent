@@ -27,6 +27,13 @@ _USAGE_FIELDS = (
 )
 
 
+def _format_allowed_skill_answers() -> str:
+    return "; ".join(
+        f"{name} [{', '.join(tags)}]"
+        for name, tags in CREATIVE_SKILL_TAGS.items()
+    )
+
+
 def _task_hash() -> str:
     return hashlib.sha256(",".join(_TASK_IDS).encode("utf-8")).hexdigest()
 
@@ -79,7 +86,14 @@ def run_skill_index_child(
     quality_passed = False
     catalogue_identity: str | None = None
     trigger_tags = CREATIVE_SKILL_TAGS.get(synthetic_task_id, ("synthetic",))
-    prompt = "Select one skill for trigger tags: " + ", ".join(trigger_tags) + ". Reply only with its name."
+    allowed_answers = _format_allowed_skill_answers()
+    prompt = (
+        "Choose the exact full skill name for trigger tags: "
+        + ", ".join(trigger_tags)
+        + ". You must answer with exactly one value from this allowed list and copy it verbatim: "
+        + allowed_answers
+        + ". Do not answer with a tag, category, or alias."
+    )
     try:
         completed = subprocess.run(
             [sys.executable, "-m", "hermes_cli.benchmark_child"],

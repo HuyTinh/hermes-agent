@@ -66,7 +66,7 @@ def _strip_terminal_fence_leaks(text: str) -> str:
 
     cleaned_lines: List[str] = []
     for line in text.splitlines(keepends=True):
-        had_terminal_wrapper = "__HERMES_FENCE_" in line or "\x1b]" in line
+        had_terminal_wrapper = "__HERMES_FENCE_" in line or "\x1b]" in line or "\x07" in line
         cleaned = _OSC_SEQUENCE_RE.sub("", line)
         cleaned = _FENCE_MARKER_RE.sub("", cleaned)
         cleaned = cleaned.replace("\x07", "")
@@ -451,7 +451,7 @@ class FileOperations(ABC):
     """Abstract interface for file operations across terminal backends."""
     
     @abstractmethod
-    def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> ReadResult:
+    def read_file(self, path: str, offset: int = 1, limit: int = 300) -> ReadResult:
         """Read a file with pagination support."""
         ...
 
@@ -728,7 +728,7 @@ MAX_LINES = 2000
 MAX_LINE_LENGTH = 2000
 MAX_FILE_SIZE = 50 * 1024  # 50KB
 DEFAULT_READ_OFFSET = 1
-DEFAULT_READ_LIMIT = 2000
+DEFAULT_READ_LIMIT = 300
 DEFAULT_SEARCH_OFFSET = 0
 DEFAULT_SEARCH_LIMIT = 50
 
@@ -1133,7 +1133,7 @@ class ShellFileOperations(FileOperations):
     # READ Implementation
     # =========================================================================
     
-    def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> ReadResult:
+    def read_file(self, path: str, offset: int = 1, limit: int = 300) -> ReadResult:
         """
         Read a file with pagination, binary detection, and line numbers.
         

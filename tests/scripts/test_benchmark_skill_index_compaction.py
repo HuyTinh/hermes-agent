@@ -95,7 +95,7 @@ def test_child_descriptor_is_private_and_requires_matching_catalogue_identity(mo
     assert captured["command"][1:] == ["-m", "hermes_cli.benchmark_child"]
     assert captured["descriptor"] == {
         "benchmark_kind": "skill_index",
-        "prompt": "Select one skill for trigger tags: synthetic. Reply only with its name.",
+        "prompt": "Choose the exact full skill name for trigger tags: synthetic. You must answer with exactly one value from this allowed list and copy it verbatim: architecture-diagram [architecture, SVG, cloud]; ascii-art [ASCII, figlet, image]; ascii-video [ASCII, video, GIF]; baoyu-infographic [infographic, layouts, visualization]; claude-design [HTML, landing page, prototype]; code-flow-story [code flow, source, HTML]; comfyui [diffusion, image, video]; design-md [DESIGN.md, tokens, validation]; excalidraw [diagram, Excalidraw, JSON]; frontend-visual-preflight [frontend, visual QA, usability]; humanizer [writing, voice, AI-isms]; manim-video [Manim, math, animation]; p5js [p5.js, shaders, interactive]; popular-web-designs [design systems, HTML, CSS]; pretext [browser demo, text layout, creative]; short-form-video-production [TikTok, Reels, Shorts]; sketch [HTML mockup, variants, compare]; songwriting-and-ai-music [songwriting, Suno, music]; touchdesigner-mcp [TouchDesigner, MCP, visuals]. Do not answer with a tag, category, or alias.",
         "expected_skill": "case-1",
         "model": "m",
         "provider": "p",
